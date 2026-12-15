@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       timescaledb:
-        image: timescale/timescaledb-ha:pg18
+        image: timescale/timescaledb-ha:pg18.7-ts2.32.3  # matches production (TimescaleDB 2.32.3, PostgreSQL 18.7)
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres

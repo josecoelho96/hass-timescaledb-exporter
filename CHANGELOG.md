@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Schema v2 migration (`V008__schema_v2.sql`)** — WP1 of the v0.2.0 plan:
+  - The existing `ha_states` hypertable and its 5 continuous aggregates are renamed to `ha_states_legacy` and `*_legacy`. Their data is kept as is (no in-place rewrite); their refresh policies are removed, their compression and retention policies are kept. A background backfill into the new table follows in a later release.
+  - New `ha_states` hypertable with a `UNIQUE (entity_id, time)` constraint (idempotent `ON CONFLICT DO NOTHING` writes), `attributes_id` instead of an inline `attributes` JSONB column, and new `is_state_change` and `origin` columns.
+  - New `ha_state_attributes` table: deduplicated attributes keyed by `md5(attributes::jsonb::text)::uuid`.
+  - New `ha_states_with_attributes` view for queries that read `attributes`.
+  - New `ha_dead_letter` and `ha_backfill_progress` tables (used by upcoming work).
+  - Continuous aggregates recreated on the new table with a `sum_value` column, and `ha_state_changes_*` now skip attribute-only updates (`is_state_change = FALSE`).
+- `db/sql.py` module holding runtime SQL statements, and `ORIGIN_*` constants.
+
+### Fixed
+
+- V008 no longer fails forever when a user has dropped one of the v1 continuous aggregates by hand: the renames use `IF EXISTS` and the policy removals check the view exists (D4).
+- Integration tests: migrations retry on the V005/V007 job deadlock on a fresh DB (D1), and the cleanup fixture waits for running TimescaleDB jobs before dropping objects (D2).
+- `ha_states_hourly` and `ha_states_daily` `avg_value` is now weighted by sample count instead of being an unweighted mean of means (B4).
+
+### Changed
+
+- Docker Compose and CI pin TimescaleDB to `timescale/timescaledb-ha:pg18.7-ts2.32.3`, matching production.
+
+> **Not releasable on its own:** the writer still targets the v1 `ha_states` layout. Don't release until the writer rewrite (WP2) is merged.
+
 ## [0.1.1] - 2026-03-19
 
 ### Fixed

@@ -31,3 +31,9 @@ DEFAULT_MAX_QUEUE_SIZE = 10000
 
 # State values to ignore for numeric parsing
 IGNORED_STATES = frozenset({"unavailable", "unknown", "none", ""})
+
+# ha_states.origin values (schema v2, migration V008)
+ORIGIN_LIVE = 0  # live state_changed event (including spool replay)
+ORIGIN_SNAPSHOT = 1  # startup snapshot of current states (WP6)
+ORIGIN_BACKFILL = 2  # copied from ha_states_legacy (WP5)
+ORIGIN_RECORDER_IMPORT = 3  # reserved: import from the HA recorder (WP9)
