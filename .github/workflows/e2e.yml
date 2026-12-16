@@ -1,0 +1,32 @@
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  cancel-in-progress: true
+  group: e2e-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -e . "pytest>=8.0"
+      - name: Run the smoke test
+        run: make e2e-test PYTEST=pytest
+      - name: Remove the stack
+        if: always()
+        run: docker compose -f e2e/docker-compose.yml down --volumes --remove-orphans

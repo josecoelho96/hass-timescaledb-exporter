@@ -1,0 +1,40 @@
+# Throwaway stack for the automated smoke test (`make e2e-test`).
+# Not the manual-testing stack: that is ../docker-compose.yml. The project name,
+# volumes and ports differ, so the two can run at the same time.
+name: hass-timescaledb-exporter-e2e
+
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:2026.3.2
+    ports:
+      - "127.0.0.1:18123:8123"
+    volumes:
+      - ha-config:/config
+      - ./configuration.yaml:/config/configuration.yaml:ro
+      - ../custom_components/timescaledb_exporter:/config/custom_components/timescaledb_exporter:ro
+    environment:
+      TZ: UTC
+    stop_grace_period: 60s  # let Home Assistant save its config entries and tokens
+
+  timescaledb:
+    image: timescale/timescaledb-ha:pg18.7-ts2.32.3  # keep in step with ../docker-compose.yml
+    ports:
+      - "127.0.0.1:15432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${E2E_DB_PASSWORD:-}  # generated per run by test_smoke.py
+      POSTGRES_DB: homeassistant
+      PGDATA: /home/postgres/pgdata/data
+      TIMESCALEDB_TELEMETRY: "off"
+    healthcheck:
+      # -h: the temporary server used during initdb only listens on the socket
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d homeassistant"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    volumes:
+      - tsdb-data:/home/postgres/pgdata/data
+
+volumes:
+  ha-config:
+  tsdb-data:

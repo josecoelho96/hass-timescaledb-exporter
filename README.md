@@ -198,6 +198,16 @@ Open the repo in VS Code and select **Reopen in Container** when prompted. The d
 - Has Docker-in-Docker for running TimescaleDB
 - Forwards ports 8123 (HA) and 5432 (TimescaleDB)
 
+### End-to-End Smoke Test
+
+```bash
+make e2e-test
+```
+
+This starts a real Home Assistant server and TimescaleDB, sets up the integration through the config flow, changes synthetic entities, and checks the rows in the database, including after a Home Assistant restart. It only needs Docker and the dev dependencies. The stack (`e2e/docker-compose.yml`) has its own containers, volumes and ports (18123 and 15432 on 127.0.0.1), so it doesn't touch the manual-testing stack below, and it's always removed at the end. CI runs it in `.github/workflows/e2e.yml`.
+
+The two checks that read rows back are marked as expected failures until the writer supports schema v2 (WP2 in `docs/IMPROVEMENT_PLAN.md`).
+
 ### Manual Testing with Home Assistant
 
 ```bash
@@ -254,6 +264,7 @@ hass-timescaledb-exporter/
 │   ├── test_migrations.py           # Migration manager tests
 │   ├── test_policies.py             # Retention/compression policy tests
 │   └── integration/                 # Real DB integration tests
+├── e2e/                             # End-to-end smoke test (real HA + TimescaleDB)
 ├── .devcontainer/                   # VS Code devcontainer
 ├── .github/workflows/ci.yml        # CI: lint, test, validate
 ├── grafana/dashboard.json           # Pre-built Grafana dashboard

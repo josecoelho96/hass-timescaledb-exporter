@@ -1,5 +1,5 @@
 .PHONY: help install lint format test test-unit test-integration test-all \
-       e2e-up e2e-down e2e-logs e2e-psql clean \
+       e2e-test e2e-up e2e-down e2e-logs e2e-psql clean \
        prod-check prod-check-synthetic-dump prod-check-down
 
 VENV := .venv
@@ -21,13 +21,13 @@ install: ## Create venv and install dev dependencies
 # ── Quality ──────────────────────────────────────────────────────────────────
 
 lint: ## Run ruff linter
-	$(RUFF) check custom_components/ tests/ scripts/
+	$(RUFF) check custom_components/ tests/ e2e/ scripts/
 
 format: ## Auto-format code with ruff
-	$(RUFF) format custom_components/ tests/ scripts/
+	$(RUFF) format custom_components/ tests/ e2e/ scripts/
 
 format-check: ## Check formatting without modifying files
-	$(RUFF) format --check custom_components/ tests/ scripts/
+	$(RUFF) format --check custom_components/ tests/ e2e/ scripts/
 
 check: lint format-check ## Run all quality checks (lint + format)
 
@@ -47,6 +47,9 @@ test-all: ## Run all tests (unit + integration)
 	$(PYTEST) tests/ -vv --no-cov
 
 # ── E2E / Manual Testing ────────────────────────────────────────────────────
+
+e2e-test: ## Run the automated smoke test (own throwaway HA + TimescaleDB stack)
+	$(PYTEST) -c e2e/pytest.ini e2e/
 
 e2e-up: ## Start full HA + TimescaleDB stack for manual testing
 	@mkdir -p ha-config
