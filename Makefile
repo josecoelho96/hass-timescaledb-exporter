@@ -1,5 +1,6 @@
 .PHONY: help install lint format test test-unit test-integration test-all \
-       e2e-up e2e-down e2e-logs e2e-psql clean
+       e2e-up e2e-down e2e-logs e2e-psql clean \
+       prod-check prod-check-synthetic-dump prod-check-down
 
 VENV := .venv
 PYTHON := $(VENV)/bin/python
@@ -20,13 +21,13 @@ install: ## Create venv and install dev dependencies
 # ── Quality ──────────────────────────────────────────────────────────────────
 
 lint: ## Run ruff linter
-	$(RUFF) check custom_components/ tests/
+	$(RUFF) check custom_components/ tests/ scripts/
 
 format: ## Auto-format code with ruff
-	$(RUFF) format custom_components/ tests/
+	$(RUFF) format custom_components/ tests/ scripts/
 
 format-check: ## Check formatting without modifying files
-	$(RUFF) format --check custom_components/ tests/
+	$(RUFF) format --check custom_components/ tests/ scripts/
 
 check: lint format-check ## Run all quality checks (lint + format)
 
@@ -66,6 +67,20 @@ e2e-logs: ## Tail logs from all containers
 
 e2e-psql: ## Open psql shell to TimescaleDB
 	docker exec -it timescaledb psql -U postgres -d homeassistant
+
+# ── Production-copy migration check (local only, never in CI) ──────────────
+# See docs/PROD_CHECK.md. KEEP=1 keeps the container and restored template.
+
+prod-check: ## Apply this checkout's migrations to a restored prod dump (DUMP=<path>)
+	@test -n "$(DUMP)" || (echo "usage: make prod-check DUMP=<path to pg_dump -Fc file>" && exit 1)
+	PYTHON=$(abspath $(PYTHON)) scripts/prod_check.sh run "$(DUMP)"
+
+prod-check-synthetic-dump: ## Build a small synthetic V007 dump for testing prod-check (OUT=<path>)
+	@test -n "$(OUT)" || (echo "usage: make prod-check-synthetic-dump OUT=<path>" && exit 1)
+	PYTHON=$(abspath $(PYTHON)) scripts/prod_check.sh synthetic-dump "$(OUT)"
+
+prod-check-down: ## Remove the prod-check container kept with KEEP=1
+	scripts/prod_check.sh down
 
 # ── Cleanup ──────────────────────────────────────────────────────────────────
 
