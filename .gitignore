@@ -58,3 +58,7 @@ Thumbs.db
 
 # Docker volumes
 tsdb-data/
+
+# Production dumps for scripts/prod_check.sh (private data, never commit)
+.prod-dumps/
+*.dump

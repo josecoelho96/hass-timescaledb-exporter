@@ -226,6 +226,12 @@ docker exec -it timescaledb psql -U postgres -d homeassistant
 # SELECT * FROM ha_states ORDER BY time DESC LIMIT 10;
 ```
 
+### Checking migrations against production data
+
+Before merging a PR that adds a migration, run `make prod-check DUMP=<path>` against a
+restored copy of the production database. It is local and manual only. See
+[docs/PROD_CHECK.md](docs/PROD_CHECK.md).
+
 ### Project Structure
 
 ```
