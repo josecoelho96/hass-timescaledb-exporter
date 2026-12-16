@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - V008 no longer fails forever when a user has dropped one of the v1 continuous aggregates by hand: the renames use `IF EXISTS` and the policy removals check the view exists (D4).
+- The minimum Home Assistant version is now declared as 2024.4.0 instead of 2024.1.0. The integration never worked on older versions: the config flow failed to load because `ConfigFlowResult` doesn't exist there.
 - Integration tests: migrations retry on the V005/V007 job deadlock on a fresh DB (D1), and the cleanup fixture waits for running TimescaleDB jobs before dropping objects (D2).
 - `ha_states_hourly` and `ha_states_daily` `avg_value` is now weighted by sample count instead of being an unweighted mean of means (B4).
 
