@@ -1,0 +1,3 @@
+# Minimal config: the frontend pulls in the API, auth, config flows and onboarding.
+# No default_config, so the test server does no discovery or cloud access.
+frontend:
