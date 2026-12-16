@@ -25,7 +25,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 
 ## Requirements
 
-- Home Assistant 2024.1.0 or later
+- Home Assistant 2024.4.0 or later
 - TimescaleDB 2.13+ (PostgreSQL 16 or 17 recommended)
 
 ## Installation
