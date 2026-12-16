@@ -99,10 +99,13 @@ The report has these sections:
   the migration backend, which matters because a migration that touches every
   chunk takes a lock per chunk. On failure it shows the SQLSTATE, the message with
   literals redacted, and schema, table, column and constraint names.
-- **Row counts**: `ha_states` and `ha_states_legacy` before and after. The raw
-  total must not change.
+- **Row counts**: `ha_states` and `ha_states_legacy` before and after. The run
+  fails if the raw total changes.
 - **Continuous aggregates**: the row count of every cagg before and after, with the
-  `*_legacy` ones listed on their own.
+  `*_legacy` ones listed on their own. The run fails if an existing cagg
+  disappears or its row count changes (a renamed cagg is compared with its
+  `*_legacy` name). A migration that drops or rebuilds a cagg on purpose will fail
+  here, so explain it in the PR.
 - **Background jobs**: job counts per procedure, plus these checks:
   - no refresh jobs on `*_legacy` objects;
   - no retention jobs on `*_legacy` objects, because they would delete history

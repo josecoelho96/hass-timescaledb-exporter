@@ -299,8 +299,16 @@ def print_section(title: str) -> None:
     print(f"\n── {title} " + "─" * max(0, 70 - len(title)))
 
 
-def report_counts(before: Snapshot, after: Snapshot) -> None:
-    """Print table and cagg counts side by side."""
+def print_check(title: str, problems: list[str]) -> list[str]:
+    """Print one check with its problems, and return the problems."""
+    print(f"[{'FAIL' if problems else 'ok'}] {title}")
+    for problem in problems:
+        print(f"       {problem}")
+    return problems
+
+
+def report_counts(before: Snapshot, after: Snapshot) -> list[str]:
+    """Print table and cagg counts side by side and return failed checks."""
     print_section("Row counts")
     print(f"{'object':<40}{'before':>15}{'after':>15}")
     for table in COUNT_TABLES:
@@ -325,6 +333,25 @@ def report_counts(before: Snapshot, after: Snapshot) -> None:
         for name in legacy:
             print(f"  {name:<38}{fmt_int(after.caggs.get(name)):>15}")
 
+    raw_problems = []
+    if total_before != total_after:
+        raw_problems.append(f"raw rows changed from {total_before:,} to {total_after:,}")
+    cagg_problems = []
+    for name, rows in before.caggs.items():
+        # A cagg renamed by a migration keeps its rows under the *_legacy name.
+        renamed = f"{name}_legacy"
+        was_renamed = renamed in after.caggs and renamed not in before.caggs
+        now = after.caggs.get(renamed if was_renamed else name)
+        if now is None:
+            cagg_problems.append(f"{name} no longer exists")
+        elif now != rows:
+            cagg_problems.append(f"{name} changed from {rows:,} to {now:,} rows")
+    print()
+    return [
+        *print_check("raw rows unchanged", raw_problems),
+        *print_check("existing aggregates keep their rows", cagg_problems),
+    ]
+
 
 def check_jobs(before: Snapshot, after: Snapshot) -> list[str]:
     """Print the job summary and return failed checks."""
@@ -340,10 +367,7 @@ def check_jobs(before: Snapshot, after: Snapshot) -> list[str]:
     print()
 
     def check(title: str, problems: list[str]) -> None:
-        print(f"[{'FAIL' if problems else 'ok'}] {title}")
-        for problem in problems:
-            print(f"       {problem}")
-        failures.extend(problems)
+        failures.extend(print_check(title, problems))
 
     legacy = [j for j in after.jobs.values() if j.target.endswith("_legacy")]
     check(
@@ -523,7 +547,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
         print("\ncounting rows after migrating...", flush=True)
         after = await take_snapshot(observer)
         print(f"schema version after:      {after.version}")
-        report_counts(before, after)
+        failures += report_counts(before, after)
         failures += check_jobs(before, after)
         print_section("Timing of the report itself")
         print(f"snapshot before: {before.seconds:.2f}s, snapshot after: {after.seconds:.2f}s")
