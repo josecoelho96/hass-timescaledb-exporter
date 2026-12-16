@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.timescaledb_exporter.const import Origin
 from custom_components.timescaledb_exporter.db.migrations.manager import (
     Migration,
     MigrationManager,
@@ -220,6 +221,8 @@ class TestShippedMigrations:
             assert f"add_continuous_aggregate_policy('{view}'," in sql
             assert f"IF to_regclass('{view}_legacy') IS NOT NULL THEN" in sql
             assert f"remove_continuous_aggregate_policy('{view}_legacy'," in sql
+            assert f"remove_retention_policy('{view}_legacy'," in sql
+        assert "remove_retention_policy('ha_states_legacy'," in sql
         assert not re.search(r"ALTER MATERIALIZED VIEW (?!IF EXISTS)\S+\s+RENAME", sql)
         for table in (
             "ha_state_attributes",
@@ -231,3 +234,9 @@ class TestShippedMigrations:
         # B4: weighted average in the hierarchical aggregates
         assert sql.count("SUM(sum_value) / NULLIF(SUM(sample_count), 0)") == 2
         assert "AVG(avg_value)" not in sql
+
+    async def test_v008_origin_check_matches_enum(self, shipped: dict[int, Migration]) -> None:
+        """The origin CHECK constraint and const.Origin list the same values."""
+        match = re.search(r"CHECK \(origin IN \(([^)]*)\)\)", shipped[8].sql)
+        assert match
+        assert set(re.findall(r"'(\w+)'", match.group(1))) == set(Origin)

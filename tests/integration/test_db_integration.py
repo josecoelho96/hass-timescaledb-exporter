@@ -17,6 +17,7 @@ import shutil
 import asyncpg
 import pytest
 
+from custom_components.timescaledb_exporter.const import Origin
 from custom_components.timescaledb_exporter.db.migrations import manager as manager_module
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 from custom_components.timescaledb_exporter.db.writer import (
@@ -415,6 +416,9 @@ async def test_v008_upgrade_preserves_legacy_data(db_pool: asyncpg.Pool, tmp_pat
             "SELECT compress_chunk(c, if_not_compressed => TRUE) FROM show_chunks('ha_states', "
             f"older_than => '{(base + timedelta(days=1)).isoformat()}'::timestamptz) c"
         )
+        # The options flow can add retention to caggs that have none by default
+        for view in ("ha_states_daily", "ha_state_changes_hourly", "ha_state_changes_daily"):
+            await conn.execute(f"SELECT add_retention_policy('{view}', INTERVAL '900 days')")
         for view in V2_CAGGS:  # pre-V008 names
             await refresh_cagg(conn, view, base - timedelta(days=1), base + timedelta(days=4))
 
@@ -448,7 +452,14 @@ async def test_v008_upgrade_preserves_legacy_data(db_pool: asyncpg.Pool, tmp_pat
             assert refresh[f"{view}_legacy"] == 0, view
             assert refresh[view] == 1, view
 
-        # Legacy compression/retention jobs are kept on the renamed objects
+        # Legacy data is frozen: no retention job may delete it before the backfill
+        retention = await jobs_by_view(conn, "policy_retention")
+        for view in V2_CAGGS:
+            assert retention[f"{view}_legacy"] == 0, view
+        assert retention["ha_states_5min"] == 1
+        assert retention["ha_states_hourly"] == 1
+
+        # Legacy compression jobs are kept on the renamed objects
         compression = await jobs_by_view(conn, "policy_compression")
         for view in V2_CAGGS:
             assert compression[f"{view}_legacy"] == 1, view
@@ -457,10 +468,7 @@ async def test_v008_upgrade_preserves_legacy_data(db_pool: asyncpg.Pool, tmp_pat
             "SELECT proc_name FROM timescaledb_information.jobs "
             "WHERE hypertable_name = 'ha_states_legacy'"
         )
-        assert sorted(r["proc_name"] for r in legacy_jobs) == [
-            "policy_compression",
-            "policy_retention",
-        ]
+        assert [r["proc_name"] for r in legacy_jobs] == ["policy_compression"]
 
         progress = await conn.fetchrow("SELECT * FROM ha_backfill_progress")
         assert progress["task"] == "legacy_states_v2"
@@ -527,7 +535,7 @@ async def test_v008_fresh_install_schema(db_pool: asyncpg.Pool) -> None:
             "attributes_id": "uuid",
             "context_id": "text",
             "is_state_change": "boolean",
-            "origin": "smallint",
+            "origin": "text",
         }
         constraint = await conn.fetchval(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
@@ -585,8 +593,8 @@ async def test_v008_fresh_install_schema(db_pool: asyncpg.Pool) -> None:
             "SELECT entity_id, attributes, origin FROM ha_states_with_attributes ORDER BY entity_id"
         )
         assert [(r["entity_id"], r["attributes"], r["origin"]) for r in rows] == [
-            ("sensor.no_attrs", None, 0),
-            ("sensor.power", {"unit": "W"}, 0),
+            ("sensor.no_attrs", None, "live"),
+            ("sensor.power", {"unit": "W"}, "live"),
         ]
 
 
@@ -639,6 +647,44 @@ async def test_v008_on_conflict_do_nothing_compressed_chunk(db_pool: asyncpg.Poo
                 "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.a', 'x')",
                 t_old,
             )
+
+
+async def test_v008_origin_check_is_enforced_and_replaceable(db_pool: asyncpg.Pool) -> None:
+    """origin only accepts Origin values, and a later migration can extend the list."""
+    await migrate(MigrationManager(db_pool))
+
+    t_old = past_hour()
+    insert = "INSERT INTO ha_states (time, entity_id, origin) VALUES ($1, $2, $3)"
+
+    async with db_pool.acquire() as conn:
+        for origin in Origin:
+            await conn.execute(insert, t_old, f"sensor.{origin}", origin)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(insert, t_old, "sensor.bad", "bogus")
+
+        await pause_policy_jobs(conn)
+        await conn.execute(
+            "SELECT compress_chunk(c, if_not_compressed => TRUE) FROM show_chunks('ha_states') c"
+        )
+        assert await conn.fetchval(
+            "SELECT bool_and(is_compressed) FROM timescaledb_information.chunks "
+            "WHERE hypertable_name = 'ha_states'"
+        )
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(insert, t_old, "sensor.bad", "bogus")
+
+        # Extend the list the way a later migration would, with compressed chunks
+        values = ", ".join(f"'{v}'" for v in (*Origin, "future"))
+        for suffix in ("", " NOT VALID"):
+            async with conn.transaction():
+                await conn.execute("ALTER TABLE ha_states DROP CONSTRAINT ha_states_origin_check")
+                await conn.execute(
+                    "ALTER TABLE ha_states ADD CONSTRAINT ha_states_origin_check "
+                    f"CHECK (origin IN ({values})){suffix}"
+                )
+            await conn.execute(insert, t_old, f"sensor.future{suffix}", "future")
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute(insert, t_old, "sensor.bad", "bogus")
 
 
 async def test_v008_attribute_hash_is_key_order_independent(db_pool: asyncpg.Pool) -> None:

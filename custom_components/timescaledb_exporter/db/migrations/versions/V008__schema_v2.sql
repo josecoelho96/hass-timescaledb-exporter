@@ -29,26 +29,35 @@ ALTER MATERIALIZED VIEW IF EXISTS ha_states_5min          RENAME TO ha_states_5m
 ALTER MATERIALIZED VIEW IF EXISTS ha_state_changes_daily  RENAME TO ha_state_changes_daily_legacy;
 ALTER MATERIALIZED VIEW IF EXISTS ha_state_changes_hourly RENAME TO ha_state_changes_hourly_legacy;
 
--- Legacy caggs no longer need refreshing (the legacy table receives no new rows).
--- Their retention and compression jobs are kept: they age out naturally and are
--- removed when the legacy objects are dropped (WP5).
+-- The legacy objects are frozen until the user drops them (WP5):
+--   * no refresh: the legacy table receives no new rows;
+--   * no retention: it would delete history the backfill hasn't copied yet, and
+--     the retention options only manage the new objects. All five caggs are
+--     covered because the options can add retention to any of them.
+-- Their compression jobs are kept (they delete nothing).
 -- if_exists only covers a missing policy, not a missing view, hence to_regclass.
+SELECT remove_retention_policy('ha_states_legacy', if_exists => TRUE);
 DO $$
 BEGIN
     IF to_regclass('ha_states_5min_legacy') IS NOT NULL THEN
-        PERFORM remove_continuous_aggregate_policy('ha_states_5min_legacy',          if_exists => TRUE);
+        PERFORM remove_continuous_aggregate_policy('ha_states_5min_legacy', if_exists => TRUE);
+        PERFORM remove_retention_policy('ha_states_5min_legacy', if_exists => TRUE);
     END IF;
     IF to_regclass('ha_states_hourly_legacy') IS NOT NULL THEN
-        PERFORM remove_continuous_aggregate_policy('ha_states_hourly_legacy',        if_exists => TRUE);
+        PERFORM remove_continuous_aggregate_policy('ha_states_hourly_legacy', if_exists => TRUE);
+        PERFORM remove_retention_policy('ha_states_hourly_legacy', if_exists => TRUE);
     END IF;
     IF to_regclass('ha_states_daily_legacy') IS NOT NULL THEN
-        PERFORM remove_continuous_aggregate_policy('ha_states_daily_legacy',         if_exists => TRUE);
+        PERFORM remove_continuous_aggregate_policy('ha_states_daily_legacy', if_exists => TRUE);
+        PERFORM remove_retention_policy('ha_states_daily_legacy', if_exists => TRUE);
     END IF;
     IF to_regclass('ha_state_changes_hourly_legacy') IS NOT NULL THEN
         PERFORM remove_continuous_aggregate_policy('ha_state_changes_hourly_legacy', if_exists => TRUE);
+        PERFORM remove_retention_policy('ha_state_changes_hourly_legacy', if_exists => TRUE);
     END IF;
     IF to_regclass('ha_state_changes_daily_legacy') IS NOT NULL THEN
-        PERFORM remove_continuous_aggregate_policy('ha_state_changes_daily_legacy',  if_exists => TRUE);
+        PERFORM remove_continuous_aggregate_policy('ha_state_changes_daily_legacy', if_exists => TRUE);
+        PERFORM remove_retention_policy('ha_state_changes_daily_legacy', if_exists => TRUE);
     END IF;
 END
 $$;
@@ -72,8 +81,12 @@ CREATE TABLE ha_states (
     attributes_id    UUID,             -- NULL only if attributes were NULL
     context_id       TEXT,
     is_state_change  BOOLEAN,          -- TRUE if state differs from previous state; NULL = unknown
-    origin           SMALLINT         NOT NULL DEFAULT 0,  -- 0 live, 1 snapshot, 2 backfill, 3 recorder import
-    CONSTRAINT ha_states_entity_time_key UNIQUE (entity_id, time)
+    origin           TEXT             NOT NULL DEFAULT 'live',  -- const.py: Origin
+    CONSTRAINT ha_states_entity_time_key UNIQUE (entity_id, time),
+    -- To add a value later: DROP and re-ADD this constraint in one migration. Use
+    -- NOT VALID to skip scanning existing rows (works with compressed chunks).
+    CONSTRAINT ha_states_origin_check
+        CHECK (origin IN ('live', 'snapshot', 'backfill', 'recorder_import'))
 );
 SELECT create_hypertable('ha_states', by_range('time', INTERVAL '1 day'));
 
