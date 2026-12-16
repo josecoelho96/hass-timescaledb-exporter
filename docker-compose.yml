@@ -15,7 +15,7 @@ services:
       TZ: UTC
 
   timescaledb:
-    image: timescale/timescaledb-ha:pg18
+    image: timescale/timescaledb-ha:pg18.7-ts2.32.3  # matches production (TimescaleDB 2.32.3, PostgreSQL 18.7)
     container_name: timescaledb
     ports:
       - "127.0.0.1:5432:5432"

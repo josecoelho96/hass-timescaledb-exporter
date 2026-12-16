@@ -18,18 +18,12 @@ from ..const import (
     DEFAULT_MAX_QUEUE_SIZE,
     IGNORED_STATES,
 )
+from .sql import UPSERT_METADATA_SQL, WRITE_STATES_SQL
 
 _LOGGER = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
 _PERMANENT_ERRORS = (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError)
-
-_INSERT_SQL = (
-    "INSERT INTO ha_states "
-    "(time, entity_id, state, state_numeric, attributes, "
-    "context_id) "
-    "VALUES ($1, $2, $3, $4, $5, $6)"
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +210,7 @@ class TimescaleExporter:
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
                 async with self._pool.acquire() as conn:
-                    await conn.executemany(_INSERT_SQL, records)
+                    await conn.executemany(WRITE_STATES_SQL, records)
                 self.stats.total_writes += len(batch)
                 self.stats.last_flush_at = datetime.now(UTC)
                 self._consecutive_errors = 0
@@ -269,27 +263,7 @@ class TimescaleExporter:
                     is_numeric = sc.state_numeric is not None
 
                     await conn.execute(
-                        """
-                        INSERT INTO ha_entity_metadata
-                            (entity_id, domain, friendly_name, unit_of_measurement,
-                             device_class, is_numeric, first_seen, last_seen)
-                        VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
-                        ON CONFLICT (entity_id) DO UPDATE SET
-                            friendly_name = COALESCE(
-                                EXCLUDED.friendly_name,
-                                ha_entity_metadata.friendly_name
-                            ),
-                            unit_of_measurement = COALESCE(
-                                EXCLUDED.unit_of_measurement,
-                                ha_entity_metadata.unit_of_measurement
-                            ),
-                            device_class = COALESCE(
-                                EXCLUDED.device_class,
-                                ha_entity_metadata.device_class
-                            ),
-                            is_numeric = EXCLUDED.is_numeric,
-                            last_seen = NOW()
-                        """,
+                        UPSERT_METADATA_SQL,
                         entity_id,
                         domain,
                         friendly_name,

@@ -1,5 +1,7 @@
 """Constants for the TimescaleDB Exporter integration."""
 
+from enum import StrEnum
+
 DOMAIN = "timescaledb_exporter"
 
 # Config keys
@@ -31,3 +33,15 @@ DEFAULT_MAX_QUEUE_SIZE = 10000
 
 # State values to ignore for numeric parsing
 IGNORED_STATES = frozenset({"unavailable", "unknown", "none", ""})
+
+
+class Origin(StrEnum):
+    """Where a ha_states row came from (ha_states.origin, schema v2).
+
+    The values are enforced by the ha_states_origin_check constraint (V008).
+    """
+
+    LIVE = "live"  # live state_changed event (including spool replay)
+    SNAPSHOT = "snapshot"  # startup snapshot of current states (WP6)
+    BACKFILL = "backfill"  # copied from ha_states_legacy (WP5)
+    RECORDER_IMPORT = "recorder_import"  # reserved: import from the HA recorder (WP9)

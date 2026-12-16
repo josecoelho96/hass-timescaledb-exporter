@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.timescaledb_exporter.const import Origin
 from custom_components.timescaledb_exporter.db.migrations.manager import (
+    Migration,
     MigrationManager,
 )
 
@@ -145,3 +148,95 @@ class TestMigrate:
         manager = MigrationManager(mock_pool)
         version = await manager.get_current_version()
         assert version == 5
+
+
+SHIPPED_VERSIONS_DIR = (
+    Path(__file__).parent.parent
+    / "custom_components"
+    / "timescaledb_exporter"
+    / "db"
+    / "migrations"
+    / "versions"
+)
+
+# Checksums of migrations already applied in production. These files are
+# immutable: editing one breaks the checksum check in existing installs.
+RELEASED_CHECKSUMS = {
+    1: "ff95a57fa5304e7a",
+    2: "f3a6d26ce43bc3e6",
+    3: "919ed1bfa4742cc0",
+    4: "abe7ab7de98b8679",
+    5: "5d851fd3ca124d80",
+    6: "fbca8c7c1c328adb",
+    7: "af07591c5eca8ef0",
+}
+
+
+class TestShippedMigrations:
+    """Tests for the migration files shipped with the integration."""
+
+    @pytest.fixture
+    async def shipped(self) -> dict[int, Migration]:
+        """Load the real migration files."""
+        manager = MigrationManager(MagicMock())
+        manager._versions_dir = SHIPPED_VERSIONS_DIR
+        return {m.version: m for m in await manager.load_migrations()}
+
+    async def test_versions_are_contiguous(self, shipped: dict[int, Migration]) -> None:
+        """Versions start at 1 with no gaps and include V008."""
+        assert list(shipped) == list(range(1, len(shipped) + 1))
+        assert 8 in shipped
+        assert shipped[8].name == "schema_v2"
+
+    async def test_released_migrations_unchanged(self, shipped: dict[int, Migration]) -> None:
+        """V001-V007 must never be edited."""
+        for version, checksum in RELEASED_CHECKSUMS.items():
+            assert shipped[version].checksum == checksum, f"V{version:03d} was modified"
+
+    async def test_v008_is_transaction_safe(self, shipped: dict[int, Migration]) -> None:
+        """V008 runs inside the manager's transaction: no statements that forbid it."""
+        sql = shipped[8].sql.upper()
+        assert "CALL REFRESH_CONTINUOUS_AGGREGATE" not in sql
+        assert "CONCURRENTLY" not in sql
+        assert "VACUUM" not in sql
+        assert "COMMIT" not in sql
+
+    async def test_v008_defines_v2_schema(self, shipped: dict[int, Migration]) -> None:
+        """V008 renames legacy objects and creates the v2 objects."""
+        sql = shipped[8].sql
+        assert "ALTER TABLE ha_states RENAME TO ha_states_legacy;" in sql
+        assert "CONSTRAINT ha_states_entity_time_key UNIQUE (entity_id, time)" in sql
+        for view in (
+            "ha_states_5min",
+            "ha_states_hourly",
+            "ha_states_daily",
+            "ha_state_changes_hourly",
+            "ha_state_changes_daily",
+        ):
+            # D4: a cagg dropped by the user must not make V008 fail forever
+            assert re.search(
+                rf"ALTER MATERIALIZED VIEW IF EXISTS {view}\s+RENAME TO {view}_legacy;", sql
+            )
+            assert f"CREATE MATERIALIZED VIEW {view}\n" in sql
+            assert f"add_continuous_aggregate_policy('{view}'," in sql
+            assert f"IF to_regclass('{view}_legacy') IS NOT NULL THEN" in sql
+            assert f"remove_continuous_aggregate_policy('{view}_legacy'," in sql
+            assert f"remove_retention_policy('{view}_legacy'," in sql
+        assert "remove_retention_policy('ha_states_legacy'," in sql
+        assert not re.search(r"ALTER MATERIALIZED VIEW (?!IF EXISTS)\S+\s+RENAME", sql)
+        for table in (
+            "ha_state_attributes",
+            "ha_dead_letter",
+            "ha_backfill_progress",
+        ):
+            assert f"CREATE TABLE {table} (" in sql
+        assert "CREATE VIEW ha_states_with_attributes AS" in sql
+        # B4: weighted average in the hierarchical aggregates
+        assert sql.count("SUM(sum_value) / NULLIF(SUM(sample_count), 0)") == 2
+        assert "AVG(avg_value)" not in sql
+
+    async def test_v008_origin_check_matches_enum(self, shipped: dict[int, Migration]) -> None:
+        """The origin CHECK constraint and const.Origin list the same values."""
+        match = re.search(r"CHECK \(origin IN \(([^)]*)\)\)", shipped[8].sql)
+        assert match
+        assert set(re.findall(r"'(\w+)'", match.group(1))) == set(Origin)

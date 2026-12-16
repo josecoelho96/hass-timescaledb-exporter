@@ -100,6 +100,17 @@ Current schema: `ha_states(time, entity_id, state, state_numeric, attributes JSO
 | B7 | Strings containing `\x00` can't be stored in TEXT or JSONB (`CharacterNotInRepertoireError`, or an invalid-escape error), which drops the whole batch. | WP2 |
 | B8 | Events that arrive before the listener is registered at startup, or while the DB is down at boot (`ConfigEntryNotReady` loop), are lost. | WP3, WP6 |
 
+### 1.2 Deferred issues (found in the WP1 code review)
+
+The WP1 review found these issues. **All four were fixed in the WP1 PR** (see the Status column).
+
+| # | Issue | Where | Status |
+|---|---|---|---|
+| D1 | **Integration-test flake: V005 refresh jobs deadlock with V007** (already on `main`). On a fresh DB, V005's cagg refresh jobs are scheduled to run as soon as V005 commits. They race V007's `ALTER MATERIALIZED VIEW … SET (timescaledb.compress)` and cause `DeadlockDetectedError` in about 1 in 7 `make test-integration` runs. The usual victims are `test_schema_version_tracking`, `test_retention_policy_exists` and `test_migrations_idempotent`. WP1 runs the full migration in more tests (18, up from 12), so this now happens more often. V007 is immutable, so the fix belongs in the tests. Options: retry `migrate()` on `DeadlockDetectedError` in a test helper, or pause the TimescaleDB job scheduler during migration in the fixture. Also check whether a production first install can hit the same deadlock. If it can, `MigrationManager` should retry a migration that fails with a deadlock. | `V007__enable_aggregate_compression.sql`, `tests/integration/` | **Fixed in WP1 (tests only).** Every integration test now migrates through a `migrate()` helper that retries on `DeadlockDetectedError` and counts migrations across attempts. Still open: in production, a first install that deadlocks rolls back that migration and recovers on the next setup retry; WP3's supervisor should retry migrations with backoff. |
+| D2 | **Test cleanup doesn't wait for running jobs** (already on `main`). `tests/integration/conftest.py::_clean_db` disables policy jobs and then sleeps for a fixed `pg_sleep(0.2)`, but disabling a job doesn't stop a run that's already in progress. After V008 there are about 23 policy jobs (up from 11), so a `DROP … CASCADE` is more likely to collide with a running refresh or compression job. That collision can deadlock, block, or leave a dirty DB for the next test. Fix: after disabling, poll `timescaledb_information.job_stats` and `pg_stat_activity` until no policy job is running, or retry the drops on `DeadlockDetectedError`. | `tests/integration/conftest.py` | **Fixed in WP1.** `tests/integration/helpers.py::wait_for_running_jobs` waits (up to 30 s) until no TimescaleDB job worker shows in `pg_stat_activity`, and `_clean_db` calls it in place of the fixed sleep. Tests that compress chunks themselves first call `pause_policy_jobs()`, since a policy job compressing the same chunk concurrently fails even with `if_not_compressed => TRUE`. |
+| D3 | **Legacy retention jobs no longer follow the options.** V008 renames `ha_states`, `ha_states_5min` and `ha_states_hourly` to `*_legacy`. Their V006 retention jobs follow the renamed objects (by OID) and keep the interval they had at upgrade time. `policies.py` manages policies by object name, so changing the retention options afterwards only affects the new tables. Example: a user changes `retention_raw_days` from 365 to 0 (keep forever) after upgrading. The legacy job still drops 365-day-old chunks of `ha_states_legacy` that the backfill hasn't copied yet, and that history is lost for good. Fix: when the backfill starts, have WP5 apply the current retention options to the `*_legacy` objects (or remove their retention jobs). Alternatively, `policies.py` could also manage the `*_legacy` names while they exist. Either way, the backfill's `effective_lower` and the legacy retention must agree. | `db/policies.py`, `db/backfill.py` | **Fixed in WP1, before release.** V008 removes the retention policies from `ha_states_legacy` and all five `*_legacy` caggs, so the legacy data stays frozen and the backfill decides what to copy from the options in force when it runs. The cost is that legacy data outlives the configured retention until it's dropped (see §5.5). |
+| D4 | **V008 fails forever if a V005 cagg is missing.** The five `ALTER MATERIALIZED VIEW … RENAME TO …_legacy` statements in V008 step A have no `IF EXISTS`. If a user dropped one of the caggs by hand (to save space, say), V008 raises `relation "…" does not exist`. The whole migration rolls back, and setup ends in an endless `ConfigEntryNotReady` loop. Fix: use `ALTER MATERIALIZED VIEW IF EXISTS`, and guard the matching `remove_continuous_aggregate_policy` calls (`if_exists => TRUE` doesn't help when the view itself is missing). **V008 can only be edited until it's released**, so decide this before WP2 merges and `main` ships. If it ships unfixed, the fix needs a new migration and a manual-recovery note. | `V008__schema_v2.sql` | **Fixed in WP1, before release.** The renames use `IF EXISTS`, and the policy removals are wrapped in a `DO` block guarded by `to_regclass`. Covered by `test_v008_applies_when_a_legacy_cagg_was_dropped`. |
+
 ---
 
 ## WP1 — Schema v2 migration (V008)
@@ -133,7 +144,7 @@ SELECT remove_continuous_aggregate_policy('ha_state_changes_hourly_legacy', if_e
 SELECT remove_continuous_aggregate_policy('ha_state_changes_daily_legacy',  if_exists => TRUE);
 ```
 
-Keep the existing retention and compression jobs on the legacy objects. They age out naturally and are removed when legacy is dropped (WP5).
+Also remove the retention policies from `ha_states_legacy` and all five `*_legacy` caggs, so nothing deletes legacy history before the backfill has copied it (D3 in §1.2). Keep the compression jobs. The shipped V008 also uses `IF EXISTS` and `to_regclass` guards for caggs a user has dropped (D4).
 
 **Step B — Attributes table.**
 
@@ -157,8 +168,10 @@ CREATE TABLE ha_states (
     attributes_id    UUID,             -- NULL only if attributes were NULL
     context_id       TEXT,
     is_state_change  BOOLEAN,          -- TRUE if state differs from previous state; NULL = unknown
-    origin           SMALLINT         NOT NULL DEFAULT 0,
-    CONSTRAINT ha_states_entity_time_key UNIQUE (entity_id, time)
+    origin           TEXT             NOT NULL DEFAULT 'live',
+    CONSTRAINT ha_states_entity_time_key UNIQUE (entity_id, time),
+    CONSTRAINT ha_states_origin_check
+        CHECK (origin IN ('live', 'snapshot', 'backfill', 'recorder_import'))
 );
 SELECT create_hypertable('ha_states', by_range('time', INTERVAL '1 day'));
 
@@ -175,7 +188,7 @@ SELECT add_retention_policy('ha_states', INTERVAL '365 days', if_not_exists => T
 ```
 
 - The unique constraint's index `(entity_id, time)` replaces the old `ix_ha_states_entity_time`, so don't create both. A b-tree scans backwards, so `ORDER BY time DESC` stays efficient.
-- `origin` values: `0` = live event (including spool replay), `1` = startup snapshot (WP6), `2` = legacy backfill (WP5), `3` = reserved for the recorder import (WP9). Add these as constants in `const.py` (`ORIGIN_LIVE`, `ORIGIN_SNAPSHOT`, `ORIGIN_BACKFILL`, `ORIGIN_RECORDER_IMPORT`).
+- `origin` values: `'live'` = live event (including spool replay), `'snapshot'` = startup snapshot (WP6), `'backfill'` = legacy backfill (WP5), `'recorder_import'` = reserved for the recorder import (WP9). They're defined by the `Origin` `StrEnum` in `const.py`. To add one, a migration drops and re-adds `ha_states_origin_check`. That works with compressed chunks on 2.32.3, and `NOT VALID` skips scanning existing rows.
 - Runtime policies (`db/policies.py`) re-apply the user's configured intervals after the migration. They address objects by name, and the names are unchanged, so **`policies.py` needs no change**.
 
 **Step D — Continuous aggregates, with the B4 fix.** Keep the existing column names so Grafana and user queries keep working, and add `sum_value`.
@@ -308,7 +321,7 @@ class StateChange:
     attributes: dict[str, Any] | None
     context_id: str | None
     is_state_change: bool | None   # NEW: old_state is None or old_state.state != new_state.state
-    origin: int = ORIGIN_LIVE      # NEW
+    origin: Origin = Origin.LIVE   # NEW
 ```
 
 In `listener.py`, compute `is_state_change` from `event.data.get("old_state")`.
@@ -329,7 +342,7 @@ WITH input AS (
            t.attributes_json::jsonb AS attributes,
            t.context_id, t.is_state_change, t.origin
     FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::float8[],
-                $5::text[], $6::text[], $7::bool[], $8::int2[])
+                $5::text[], $6::text[], $7::bool[], $8::text[])
          AS t(time, entity_id, state, state_numeric, attributes_json,
               context_id, is_state_change, origin)
 ),
@@ -588,7 +601,7 @@ ins_attrs AS (
         WHERE ha_state_attributes.last_used < EXCLUDED.last_used
 )
 INSERT INTO ha_states (time, entity_id, state, state_numeric, attributes_id, context_id, is_state_change, origin)
-SELECT time, entity_id, state, state_numeric, attributes_id, context_id, is_change, 2
+SELECT time, entity_id, state, state_numeric, attributes_id, context_id, is_change, 'backfill'
 FROM win
 ON CONFLICT (entity_id, time) DO NOTHING;
 ```
@@ -618,6 +631,7 @@ Expose `backfill_progress` as a 0–100 % value: `(upper_bound - copy_done_from)
 
 A background loop that runs once every 24h, starting 10 minutes after READY:
 - **Attribute GC** (only when `retention_raw_days > 0` and backfill `phase = 'done'`): `DELETE FROM ha_state_attributes WHERE last_used < CURRENT_DATE - (<retention_raw_days> + 2)`. Do it in batches of 10k with `ctid IN (SELECT ctid ... LIMIT 10000)` until 0 rows.
+- **Legacy retention:** V008 removed the legacy retention policies, so legacy data stays until `drop_legacy_data` is called, even past the configured retention. Decide in this WP whether to re-apply the current retention options to the `*_legacy` objects once the backfill `phase = 'done'`.
 - **Dead letter pruning:** `DELETE FROM ha_dead_letter WHERE logged_at < NOW() - INTERVAL '30 days'`.
 
 ### 5.6 Tests (integration)
@@ -675,7 +689,7 @@ Generalize the writer queue to carry `StateChange | LifecycleEvent | EntityRenam
 - At setup, enqueue `exporter_start` with `detail = {"version": <manifest version>}`.
 - Use `homeassistant.helpers.start.async_at_started(hass, cb)`. The callback fires immediately if HA is already running, for example on an integration reload. In the callback:
   1. Enqueue `ha_started`.
-  2. **Snapshot:** for every state in `hass.states.async_all()` that isn't excluded, enqueue a `StateChange` with `time = state.last_updated`, `origin = ORIGIN_SNAPSHOT` and `is_state_change = None`. Since the time is the state's own `last_updated`, this is a no-op for rows already captured (via `ON CONFLICT`), and it fills in only entities whose state was set before the listener registered. Spread the enqueueing in chunks of 1000 with `await asyncio.sleep(0)` between chunks.
+  2. **Snapshot:** for every state in `hass.states.async_all()` that isn't excluded, enqueue a `StateChange` with `time = state.last_updated`, `origin = Origin.SNAPSHOT` and `is_state_change = None`. Since the time is the state's own `last_updated`, this is a no-op for rows already captured (via `ON CONFLICT`), and it fills in only entities whose state was set before the listener registered. Spread the enqueueing in chunks of 1000 with `await asyncio.sleep(0)` between chunks.
 - **Unclean shutdown detection** (a supervisor ready callback, run once per HA start): read the latest `ha_lifecycle` row from **before** this run's `exporter_start`. If its event isn't `ha_stop` or `exporter_stop`, insert `unclean_shutdown` with `detail = {"last_event": <event>, "last_event_time": <time>, "last_state_time": (SELECT max(time) FROM ha_states WHERE time > <last_event_time>)}`.
 - **DB outage marker:** the writer records when it entered `DISCONNECTED` and how many items it spooled. On returning to `CONNECTED`, it enqueues `db_outage`.
 
@@ -881,7 +895,7 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 2. **Time-weighted averages:** if the `timescaledb_toolkit` extension is available (it is in the `timescaledb-ha` image), add a cagg `ha_states_hourly_tw` using `time_weight('LOCF', time, state_numeric)`, and expose `average(tws)`. Skip it gracefully if the extension is missing.
 3. **Bus event export:** option `exported_event_types` (list; default empty). Add a hypertable `ha_events(time, event_type, data JSONB, context_id, origin)`. Typical values: `automation_triggered`, `script_started`, `call_service`, `logbook_entry`.
 4. **Include filters and label filters:** `included_entity_globs`, `included_domains`, `excluded_labels`. Include filters are evaluated first, then exclusions. Label filters need the registry lookup, so cache it and refresh on registry events.
-5. **Recorder import:** service `timescaledb_exporter.import_recorder_history(start, end)`. It reads `states` and `state_attributes` from HA's recorder DB through `homeassistant.components.recorder.get_instance(hass)` (in the recorder executor) and writes with `origin = 3`. It's idempotent thanks to the unique constraint.
+5. **Recorder import:** service `timescaledb_exporter.import_recorder_history(start, end)`. It reads `states` and `state_attributes` from HA's recorder DB through `homeassistant.components.recorder.get_instance(hass)` (in the recorder executor) and writes with `origin = 'recorder_import'`. It's idempotent thanks to the unique constraint.
 6. **Attribute cache:** keep an LRU (10k) of attribute JSON strings known to be in the DB, and send `NULL` JSON plus a precomputed id for those. This only matters if profiling shows the attribute insert is a bottleneck. **Don't do it without measurements.**
 
 ---
