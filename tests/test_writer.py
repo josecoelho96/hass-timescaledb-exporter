@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from fractions import Fraction
 import json
 import logging
 import math
@@ -202,6 +203,24 @@ class TestSerialize:
         with_orjson = json.loads(serialize_attributes(attrs))
         monkeypatch.setattr(serialize_module, "orjson", None)
         assert json.loads(serialize_attributes(attrs)) == with_orjson
+
+    def test_numeric_subclasses_stay_numbers(self) -> None:
+        class MyFloat(float):
+            pass
+
+        out = json.loads(
+            serialize_attributes({"f": MyFloat(1.5), "nan": MyFloat("nan"), "frac": Fraction(1, 4)})
+        )
+        assert out == {"f": 1.5, "nan": None, "frac": 0.25}
+
+    def test_numpy_scalars_stay_numbers(self) -> None:
+        np = pytest.importorskip("numpy")
+        out = json.loads(
+            serialize_attributes(
+                {"f64": np.float64(1.5), "i64": np.int64(3), "f32": np.float32(np.inf)}
+            )
+        )
+        assert out == {"f64": 1.5, "i64": 3, "f32": None}
 
     def test_huge_int_falls_back_to_stdlib(self) -> None:
         assert json.loads(json_dumps({"n": 2**70})) == {"n": 2**70}
@@ -497,6 +516,70 @@ class TestRetry:
         await exporter.flush()
         callback.assert_called_once()
         assert exporter.stats.total_writes == 1
+
+    async def test_withdrawn_pool_stops_retrying(self, db: FakeDB) -> None:
+        exporter = TimescaleExporter(pool=db.pool)
+        calls = 0
+
+        def handler(ids: list[str]) -> int:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                exporter.set_pool(None)
+            raise OSError("down")
+
+        db.write_handler = handler
+        exporter.enqueue(make_sc())
+        await asyncio.wait_for(exporter.flush(), timeout=2)
+        assert calls == 2
+        assert exporter.state == WriterState.STARTING
+        assert exporter.queue_size == 1  # still queued, not dropped
+
+    async def test_timed_out_batch_is_halved(self, db: FakeDB) -> None:
+        def handler(ids: list[str]) -> int:
+            if len(ids) > 2:
+                raise TimeoutError
+            return len(ids)
+
+        db.write_handler = handler
+        exporter = TimescaleExporter(pool=db.pool, batch_size=8)
+        for i in range(8):
+            exporter.enqueue(make_sc(f"sensor.s{i}", seq=i))
+        await asyncio.wait_for(exporter.flush(), timeout=2)
+        assert exporter.stats.total_writes == 8
+        assert exporter.queue_size == 0
+        assert [len(args[1]) for args in db.writes][:3] == [8, 4, 2]
+
+    async def test_drain_during_retry_keeps_new_rows(
+        self, db: FakeDB, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(writer, "backoff_delay", lambda attempt: 0.2)
+        failed = asyncio.Event()
+
+        def handler(ids: list[str]) -> int:
+            if not failed.is_set():
+                failed.set()
+                raise OSError("down")
+            return len(ids)
+
+        db.write_handler = handler
+        exporter = TimescaleExporter(pool=db.pool)
+        first = make_sc("sensor.first")
+        exporter.enqueue(first)
+        task = asyncio.create_task(exporter.flush())
+        await asyncio.wait_for(failed.wait(), timeout=2)
+
+        # The flush holds the lock in its backoff sleep, so drain times out.
+        assert await exporter.drain(0.05) == [first]
+        new = [make_sc(f"sensor.new{i}", seq=i + 1) for i in range(3)]
+        for item in new:
+            exporter.enqueue(item)
+        await asyncio.wait_for(task, timeout=2)
+
+        assert exporter.queue_size == 0
+        # db.writes also records the failed first attempt (sensor.first).
+        assert db.written_entity_ids == ["sensor.first"] + [r.entity_id for r in new]
+        assert exporter.stats.total_writes == 3
 
 
 # ── Poison isolation ─────────────────────────────────────────────────────────

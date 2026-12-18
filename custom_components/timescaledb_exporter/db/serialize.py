@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import date, datetime, time
 import json
 import math
+import numbers
 from typing import Any
 
 try:  # HA ships orjson; fall back to the stdlib if it isn't importable.
@@ -59,7 +60,14 @@ def _clean(obj: Any) -> Any:
     if isinstance(obj, bool) or obj is None or isinstance(obj, int):
         return obj
     if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
+        # float() also turns subclasses (numpy.float64) into a plain float,
+        # which orjson would otherwise reject and _default would stringify.
+        return float(obj) if math.isfinite(obj) else None
+    if isinstance(obj, numbers.Integral):  # e.g. numpy.int64
+        return int(obj)
+    if isinstance(obj, numbers.Real):  # e.g. numpy.float32, Fraction
+        value = float(obj)
+        return value if math.isfinite(value) else None
     if isinstance(obj, dict):
         return {
             (k.replace("\x00", "") if isinstance(k, str) else _clean_key(k)): _clean(v)

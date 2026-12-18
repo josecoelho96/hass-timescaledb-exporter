@@ -75,6 +75,13 @@ EXPECTED_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
     asyncpg.UndefinedTableError,
 )
 
+# Statement timeouts: the batch may simply be too slow, so it is halved.
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    asyncio.TimeoutError,
+    asyncpg.QueryCanceledError,
+)
+
 STATEMENT_TIMEOUT = 30  # seconds, per write statement
 MAX_BACKOFF = 60  # seconds
 DISCONNECTED_AFTER = 60  # seconds of continuous failure before DISCONNECTED
@@ -163,6 +170,10 @@ def _dead_letter_payload(row: StateChange) -> str:
     except Exception:
         payload = repr(row)
     return _safe_text(payload) or ""
+
+
+class _NoPoolError(Exception):
+    """Raised when a write is attempted after the pool was withdrawn."""
 
 
 class _DeadlineReached(Exception):
@@ -410,23 +421,37 @@ class TimescaleExporter:
     async def _write_next_batch(self, deadline: float | None) -> None:
         """Write the batch at the head of the queue, retrying until it's done."""
         count = min(self._batch_size, len(self._queue))
-        self._pending = list(islice(self._queue, count))
+        self._pending = pending = list(islice(self._queue, count))
 
         while True:
+            if not self._can_write:
+                # The pool was withdrawn (set_pool(None)): keep the batch queued.
+                self._pending = []
+                return
             rows = [r for r in self._pending if id(r) not in self._dead_lettered_ids]
             try:
                 if rows:
                     await self._write_isolating(rows)
             except Exception as err:
+                if isinstance(err, _NoPoolError) or not self._can_write:
+                    continue  # pool withdrawn mid-write: the check above returns
+                if isinstance(err, _TIMEOUT_ERRORS) and len(self._pending) > 1:
+                    # A batch too slow for STATEMENT_TIMEOUT would time out
+                    # forever: retry its first half; the rest stays queued.
+                    self._pending = pending = self._pending[: len(self._pending) // 2]
+                    _LOGGER.debug("Write timed out; retrying with %d rows", len(pending))
                 await self._handle_transient(err, deadline)
                 continue
             break
 
         written = [r for r in rows if id(r) not in self._dead_lettered_ids]
-        for _ in range(count):
+        # Pop only the rows of this batch: a concurrent drain() may have taken
+        # them already, and anything now at the head was never written.
+        pending_ids = {id(r) for r in pending}
+        while self._queue and id(self._queue[0]) in pending_ids:
             self._queue.popleft()
         self._pending = []
-        self._dead_lettered_ids.clear()
+        self._dead_lettered_ids -= pending_ids
         self._after_dequeue()
         self.stats.last_flush_at = datetime.now(UTC)
         self._on_write_success()
@@ -457,7 +482,9 @@ class TimescaleExporter:
 
     async def _write_rows(self, rows: list[StateChange]) -> None:
         """Run WRITE_STATES_SQL for ``rows`` (one round-trip)."""
-        assert self._pool is not None
+        pool = self._pool
+        if pool is None:
+            raise _NoPoolError
         times: list[datetime] = []
         entity_ids: list[str | None] = []
         states: list[str | None] = []
@@ -483,7 +510,7 @@ class TimescaleExporter:
             state_changes.append(r.is_state_change)
             origins.append(str(r.origin))
 
-        async with self._pool.acquire() as conn:
+        async with pool.acquire() as conn:
             status = await conn.execute(
                 WRITE_STATES_SQL,
                 times,
@@ -506,7 +533,9 @@ class TimescaleExporter:
 
     async def _dead_letter(self, row: StateChange, err: BaseException) -> None:
         """Move a row that can never be written to ha_dead_letter."""
-        assert self._pool is not None
+        pool = self._pool
+        if pool is None:
+            raise _NoPoolError
         _LOGGER.error(
             "Can't write state change for %s at %s (%r); moved it to ha_dead_letter",
             row.entity_id,
@@ -514,7 +543,7 @@ class TimescaleExporter:
             err,
         )
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 await conn.execute(
                     INSERT_DEAD_LETTER_SQL,
                     _safe_text(row.entity_id),
