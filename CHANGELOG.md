@@ -37,6 +37,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.
+- The in-memory write queue now holds 50,000 state changes instead of 10,000, so it covers longer database outages (about 40 minutes at 20 events/s) before events are dropped. A typical queued event takes about 0.5 KB.
 - Docker Compose and CI pin TimescaleDB to `timescale/timescaledb-ha:pg18.7-ts2.32.3`, matching production.
 
 ## [0.1.1] - 2026-03-19
