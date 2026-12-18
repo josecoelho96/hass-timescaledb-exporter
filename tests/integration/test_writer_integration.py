@@ -327,4 +327,7 @@ async def test_outage_loses_no_events(
     assert exporter.stats.total_dead_lettered == 0
     async with migrated.acquire() as conn:
         assert await conn.fetchval("SELECT COUNT(*) FROM ha_states") == produced
-    assert exporter.stats.total_writes == produced
+    # A cut can land after PostgreSQL committed a batch but before the reply
+    # arrived: the retry then counts those rows as duplicates (ON CONFLICT DO
+    # NOTHING). Every row is counted exactly once, as inserted or duplicate.
+    assert exporter.stats.total_writes + exporter.stats.total_duplicates == produced
