@@ -43,14 +43,6 @@ class RowsNotWritten(Exception):
     """The expected rows did not reach ha_states in time."""
 
 
-# Migration V008 changed ha_states, but the writer still uses the v1 INSERT until
-# WP2 (docs/IMPROVEMENT_PLAN.md). Strict: once WP2 lands these tests pass, which
-# fails the run until this marker is removed.
-needs_v2_writer = pytest.mark.xfail(
-    raises=RowsNotWritten, reason="the writer does not support schema v2 yet (WP2)"
-)
-
-
 def poll[T](check: Callable[[], T | None], timeout: float, what: str) -> T:
     """Call ``check`` until it returns a truthy value or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
@@ -227,7 +219,6 @@ def test_setup_through_config_flow(stack: Stack) -> None:
     stack.wait_until_entry_loaded()
 
 
-@needs_v2_writer
 def test_state_change_is_written(stack: Stack) -> None:
     """State changes made through the API reach ha_states and ha_state_attributes."""
     entity_id = "sensor.e2e_temperature"
@@ -254,7 +245,6 @@ def test_reconnects_after_restart(stack: Stack) -> None:
     stack.wait_until_entry_loaded()
 
 
-@needs_v2_writer
 def test_state_change_is_written_after_restart(stack: Stack) -> None:
     """New state changes are still written after the restart."""
     entity_id = "sensor.e2e_after_restart"

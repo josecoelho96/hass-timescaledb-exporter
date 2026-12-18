@@ -22,7 +22,7 @@ CONF_CHUNK_INTERVAL_HOURS = "chunk_interval_hours"
 # Defaults
 DEFAULT_PORT = 5432
 DEFAULT_DATABASE = "homeassistant"
-DEFAULT_BATCH_SIZE = 50
+DEFAULT_BATCH_SIZE = 500  # rows per INSERT statement
 DEFAULT_FLUSH_INTERVAL = 1
 DEFAULT_COMPRESSION_AFTER_DAYS = 7
 DEFAULT_RETENTION_RAW_DAYS = 365
@@ -30,6 +30,10 @@ DEFAULT_RETENTION_HOURLY_DAYS = 730
 DEFAULT_RETENTION_DAILY_DAYS = 0  # 0 = keep forever
 DEFAULT_CHUNK_INTERVAL_HOURS = 24
 DEFAULT_MAX_QUEUE_SIZE = 10000
+
+# Option limits
+MIN_BATCH_SIZE = 1
+MAX_BATCH_SIZE = 5000
 
 # State values to ignore for numeric parsing
 IGNORED_STATES = frozenset({"unavailable", "unknown", "none", ""})
@@ -45,3 +49,12 @@ class Origin(StrEnum):
     SNAPSHOT = "snapshot"  # startup snapshot of current states (WP6)
     BACKFILL = "backfill"  # copied from ha_states_legacy (WP5)
     RECORDER_IMPORT = "recorder_import"  # reserved: import from the HA recorder (WP9)
+
+
+class WriterState(StrEnum):
+    """Connection state of the writer (db/writer.py)."""
+
+    STARTING = "starting"  # no pool yet (WP3's supervisor supplies it)
+    CONNECTED = "connected"  # last write succeeded
+    RETRYING = "retrying"  # writes failing, for less than 60 s
+    DISCONNECTED = "disconnected"  # writes failing for 60 s or more

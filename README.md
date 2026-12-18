@@ -8,7 +8,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 ## Features
 
 - **Real-time export** — Listens to all `EVENT_STATE_CHANGED` events and writes to TimescaleDB
-- **Buffered batch writes** — Uses an async queue with `executemany` for efficient throughput
+- **Buffered batch writes** — Queues state changes and writes each batch in one idempotent statement; transient errors are retried until they succeed
 - **Connection recovery** — Automatic retry with exponential backoff on transient database errors
 - **Automatic schema management** — 7 versioned SQL migrations create hypertables, indexes, compression, continuous aggregates, and retention policies
 - **TimescaleDB-native features**:
@@ -62,7 +62,7 @@ After setup, click **Configure** on the integration to adjust:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| Batch size | 50 | Number of records per write batch |
+| Batch size | 500 | Rows per write statement (1–5000) |
 | Flush interval | 1s | How often to flush the write buffer |
 | Excluded entity patterns | _(empty)_ | Glob patterns to exclude (one per line, e.g. `sensor.weather_*`) |
 | Excluded domains | _(empty)_ | Domains to exclude (comma-separated, e.g. `automation,script`) |

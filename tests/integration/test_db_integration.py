@@ -9,7 +9,6 @@ Requires a running TimescaleDB instance (see docker-compose.yml).
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import shutil
@@ -25,33 +24,12 @@ from custom_components.timescaledb_exporter.db.writer import (
     TimescaleExporter,
 )
 
-from .helpers import pause_policy_jobs
+from .helpers import migrate, pause_policy_jobs
 
 pytestmark = pytest.mark.integration
 
 VERSIONS_DIR = Path(manager_module.__file__).parent / "versions"
 LATEST_VERSION = 8
-
-
-async def migrate(manager: MigrationManager, attempts: int = 3) -> int:
-    """Run ``manager.migrate()``, retrying on deadlock (D1 in the plan).
-
-    On a fresh DB the V005 refresh jobs start as soon as V005 commits and can
-    deadlock with V007's ALTER MATERIALIZED VIEW. A failed migration rolls back
-    as a whole and earlier ones stay committed, so a retry is safe. Returns the
-    number of migrations applied across all attempts, like ``migrate()``.
-    """
-    await manager.initialize()
-    before = len(await manager.get_applied_versions())
-    for attempt in range(1, attempts + 1):
-        try:
-            await manager.migrate()
-            break
-        except asyncpg.DeadlockDetectedError:
-            if attempt == attempts:
-                raise
-            await asyncio.sleep(0.5)
-    return len(await manager.get_applied_versions()) - before
 
 
 async def migrate_up_to(pool: asyncpg.Pool, tmp_path: Path, version: int) -> int:
@@ -68,16 +46,6 @@ async def migrate_up_to(pool: asyncpg.Pool, tmp_path: Path, version: int) -> int
     manager = MigrationManager(pool)
     manager._versions_dir = target
     return await migrate(manager)
-
-
-async def migrate_v1_schema(pool: asyncpg.Pool, tmp_path: Path) -> None:
-    """Migrate to the v1 schema (V001-V007) that the v0.1.x writer targets.
-
-    WP1 only moves the writer's SQL into db/sql.py; the writer still writes the
-    v1 ``ha_states`` layout until WP2 rewrites it for schema v2 (V008). The
-    writer-path tests run against V007 until then.
-    """
-    await migrate_up_to(pool, tmp_path, 7)
 
 
 async def test_migrations_create_schema(db_pool: asyncpg.Pool) -> None:
@@ -125,9 +93,9 @@ async def test_schema_version_tracking(db_pool: asyncpg.Pool) -> None:
     assert set(applied.keys()) == set(range(1, LATEST_VERSION + 1))
 
 
-async def test_write_single_state(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+async def test_write_single_state(db_pool: asyncpg.Pool) -> None:
     """Test writing a single state change to TimescaleDB."""
-    await migrate_v1_schema(db_pool, tmp_path)
+    await migrate(MigrationManager(db_pool))
 
     now = datetime.now(UTC)
     exporter = TimescaleExporter(pool=db_pool, batch_size=10, flush_interval=60)
@@ -141,7 +109,7 @@ async def test_write_single_state(db_pool: asyncpg.Pool, tmp_path: Path) -> None
         context_id="test_ctx_001",
     )
     exporter.enqueue(sc)
-    await exporter._flush_queue()
+    await exporter.flush()
 
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -154,9 +122,9 @@ async def test_write_single_state(db_pool: asyncpg.Pool, tmp_path: Path) -> None
         assert row["context_id"] == "test_ctx_001"
 
 
-async def test_write_batch_states(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+async def test_write_batch_states(db_pool: asyncpg.Pool) -> None:
     """Test batch writing multiple state changes."""
-    await migrate_v1_schema(db_pool, tmp_path)
+    await migrate(MigrationManager(db_pool))
 
     now = datetime.now(UTC)
     exporter = TimescaleExporter(pool=db_pool, batch_size=100, flush_interval=60)
@@ -172,7 +140,7 @@ async def test_write_batch_states(db_pool: asyncpg.Pool, tmp_path: Path) -> None
         )
         exporter.enqueue(sc)
 
-    await exporter._flush_queue()
+    await exporter.flush()
     assert exporter.stats.total_writes == 50
 
     async with db_pool.acquire() as conn:
@@ -180,9 +148,9 @@ async def test_write_batch_states(db_pool: asyncpg.Pool, tmp_path: Path) -> None
         assert count == 50
 
 
-async def test_write_non_numeric_state(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+async def test_write_non_numeric_state(db_pool: asyncpg.Pool) -> None:
     """Test writing non-numeric states (binary sensors, switches)."""
-    await migrate_v1_schema(db_pool, tmp_path)
+    await migrate(MigrationManager(db_pool))
 
     now = datetime.now(UTC)
     exporter = TimescaleExporter(pool=db_pool, batch_size=10, flush_interval=60)
@@ -196,7 +164,7 @@ async def test_write_non_numeric_state(db_pool: asyncpg.Pool, tmp_path: Path) ->
         context_id="test_ctx",
     )
     exporter.enqueue(sc)
-    await exporter._flush_queue()
+    await exporter.flush()
 
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -207,9 +175,9 @@ async def test_write_non_numeric_state(db_pool: asyncpg.Pool, tmp_path: Path) ->
         assert row["state_numeric"] is None
 
 
-async def test_entity_metadata_upsert(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+async def test_entity_metadata_upsert(db_pool: asyncpg.Pool) -> None:
     """Test that entity metadata is created and updated."""
-    await migrate_v1_schema(db_pool, tmp_path)
+    await migrate(MigrationManager(db_pool))
 
     now = datetime.now(UTC)
     exporter = TimescaleExporter(pool=db_pool, batch_size=10, flush_interval=60)
@@ -227,7 +195,7 @@ async def test_entity_metadata_upsert(db_pool: asyncpg.Pool, tmp_path: Path) -> 
         context_id="ctx",
     )
     exporter.enqueue(sc)
-    await exporter._flush_queue()
+    await exporter.flush()
 
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -306,9 +274,9 @@ async def test_indexes_exist(db_pool: asyncpg.Pool) -> None:
         assert "ix_ha_states_legacy_numeric" in legacy_index_names
 
 
-async def test_exporter_start_stop_lifecycle(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+async def test_exporter_start_stop_lifecycle(db_pool: asyncpg.Pool) -> None:
     """Test full exporter lifecycle: start, write, stop, verify."""
-    await migrate_v1_schema(db_pool, tmp_path)
+    await migrate(MigrationManager(db_pool))
 
     now = datetime.now(UTC)
     exporter = TimescaleExporter(pool=db_pool, batch_size=10, flush_interval=60)

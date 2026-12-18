@@ -46,6 +46,8 @@ from .const import (
     DEFAULT_RETENTION_HOURLY_DAYS,
     DEFAULT_RETENTION_RAW_DAYS,
     DOMAIN,
+    MAX_BATCH_SIZE,
+    MIN_BATCH_SIZE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -184,7 +186,12 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                     CONF_BATCH_SIZE,
                     default=current.get(CONF_BATCH_SIZE, DEFAULT_BATCH_SIZE),
                 ): NumberSelector(
-                    NumberSelectorConfig(min=1, max=1000, step=1, mode=NumberSelectorMode.BOX)
+                    NumberSelectorConfig(
+                        min=MIN_BATCH_SIZE,
+                        max=MAX_BATCH_SIZE,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
+                    )
                 ),
                 vol.Optional(
                     CONF_FLUSH_INTERVAL,
