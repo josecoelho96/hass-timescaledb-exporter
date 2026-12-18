@@ -53,12 +53,24 @@ Each run:
    to `127.0.0.1:55432`, with a random password. It doesn't touch the e2e
    `timescaledb` container on :5432. Background workers are off, so no refresh or
    compression job changes the counts during the check.
-2. Restores the dump into the template database `prodcheck_template`, between
-   `timescaledb_pre_restore()` and `timescaledb_post_restore()`.
+2. Creates the roles the dump refers to (owners, grantees and the owners of
+   TimescaleDB jobs) as `NOLOGIN` roles with no password. It then restores the
+   dump into the template database `prodcheck_template`, between
+   `timescaledb_pre_restore()` and `timescaledb_post_restore()`, keeping the
+   original owners and grants. Role names are never printed.
 3. Clones a fresh database with `CREATE DATABASE … TEMPLATE prodcheck_template`.
 4. Runs the real `MigrationManager` from this checkout against the clone. It times
    each migration and samples `pg_locks` every 10 ms from a second connection.
+   Migrations run as the role that owns `schema_migrations`, which is the
+   integration's database user in production, not as a superuser. That role is
+   given a login on the throwaway container and made owner of the clone, because
+   pg_dump doesn't record who owns the database. If the owner is `postgres`,
+   migrations run as `postgres`. See `MIGRATE_AS` below.
 5. Prints the report, drops the clone, and removes the container.
+
+For scale: on a laptop with Docker Desktop, a 2.5 GB dump (88M rows, 6 GB
+restored) took about 85 minutes to restore and about 20 minutes to clone, while
+V008 itself took about 1 second. Most of a run is the restore and the clone.
 
 To skip the restore on repeat runs, keep the container and template:
 
@@ -83,6 +95,7 @@ Other options, as environment variables:
 | `ALLOW_RESTORE_ERRORS` | `0` | Go on even if pg_restore reported errors. |
 | `PORT` | `55432` | Host port, bound to 127.0.0.1. The synthetic-dump container uses `PORT+1`. |
 | `NAME` | `ha-tsdb-prod-check` | Container name. |
+| `MIGRATE_AS` | `owner` | Which role runs the migrations. `owner`: the role that owns `schema_migrations`, without superuser rights (stricter than a superuser). `owner-superuser`: the same role made a superuser, to match a production user that is one (check with `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`). `superuser`: `postgres`. |
 | `PG_EXTRA_ARGS` | | Extra server flags, for example `"-c max_locks_per_transaction=64"` to match production's settings. |
 | `PYTHON` | `.venv/bin/python` | An interpreter with `asyncpg`. |
 
@@ -90,8 +103,9 @@ Other options, as environment variables:
 
 The report has these sections:
 
-- **Environment**: server and TimescaleDB versions, lock settings, the migrations
-  in the checkout, and which are pending on the dump.
+- **Environment**: server and TimescaleDB versions, lock settings, whether
+  migrations ran as a superuser or as the owning role, the migrations in the
+  checkout, and which are pending on the dump.
 - **Migrations**: wall time per migration, taken from the manager's own
   `Applying`/`Applied` log lines, and `FAILED` for one that raised.
 - **Lock waits and errors**: every lock wait seen (mode, lock type, relation,

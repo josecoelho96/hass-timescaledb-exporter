@@ -467,6 +467,12 @@ async def cmd_run(args: argparse.Namespace) -> int:
         print(f"timescaledb:               {ts_version}")
         print(f"max_locks_per_transaction: {settings.get('max_locks_per_transaction')}")
         print(f"max_connections:           {settings.get('max_connections')}")
+        is_super, is_postgres = await observer.fetchrow(
+            "SELECT rolsuper, current_user = 'postgres' FROM pg_roles WHERE rolname = current_user"
+        )
+        who = "postgres" if is_postgres else "the owner of schema_migrations"
+        kind = "a superuser" if is_super else "not a superuser"
+        print(f"migrations run as:         {who} ({kind})")
         print(
             f"migrations in checkout:    "
             f"{', '.join(f'V{m.version:03d}' for m in available) or 'none'}"
@@ -646,6 +652,74 @@ async def cmd_seed(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── Roles referenced by a dump ───────────────────────────────────────────────
+
+_IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)'
+_OWNER_RE = re.compile(rf"OWNER TO ({_IDENT})")
+_FOR_ROLE_RE = re.compile(rf"FOR ROLE ({_IDENT})")
+_GRANTEES_RE = re.compile(
+    r"^(?:GRANT|REVOKE)\b.*?\b(?:TO|FROM) (.+?)"
+    r"(?: WITH (?:GRANT|ADMIN) OPTION)?(?: GRANTED BY .*)?;$"
+)
+_BUILTIN_ROLES = {"postgres", "public"}
+
+
+def _unquote(ident: str) -> str:
+    ident = ident.strip()
+    if ident.startswith('"') and ident.endswith('"'):
+        return ident[1:-1].replace('""', '"')
+    return ident
+
+
+def roles_in_dump_sql(lines: Any) -> set[str]:
+    """Find role names in pg_restore SQL output (schema plus the bgw_job COPY).
+
+    Roles appear as object owners, grantees, default-privilege targets, and in
+    the owner column of TimescaleDB's job table, whose regrole type fails to
+    load when the role is missing.
+    """
+    roles: set[str] = set()
+    owner_col: int | None = None
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if owner_col is not None:
+            if line == "\\.":
+                owner_col = None
+            else:
+                fields = line.split("\t")
+                if owner_col < len(fields) and fields[owner_col] != "\\N":
+                    roles.add(_unquote(fields[owner_col]))
+            continue
+        if line.startswith("COPY _timescaledb_config.bgw_job ("):
+            cols = [c.strip() for c in line[line.index("(") + 1 : line.index(")")].split(",")]
+            owner_col = cols.index("owner") if "owner" in cols else None
+            continue
+        roles.update(_unquote(m) for m in _OWNER_RE.findall(line))
+        roles.update(_unquote(m) for m in _FOR_ROLE_RE.findall(line))
+        grant = _GRANTEES_RE.match(line)
+        if grant:
+            for grantee in grant.group(1).split(","):
+                grantee = grantee.strip().removeprefix("GROUP ").strip()
+                if re.fullmatch(_IDENT, grantee):
+                    roles.add(_unquote(grantee))
+    return {r for r in roles if r.lower() not in _BUILTIN_ROLES and not r.startswith("pg_")}
+
+
+def cmd_roles(_args: argparse.Namespace) -> int:
+    """Read pg_restore SQL on stdin and write CREATE ROLE statements to stdout.
+
+    The output goes straight to psql; role names are never shown to the user.
+    """
+    for role in sorted(roles_in_dump_sql(sys.stdin)):
+        quoted = qident(role)
+        literal = role.replace("'", "''")
+        print(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
+            f"'{literal}') THEN CREATE ROLE {quoted} NOLOGIN; END IF; END $$;"
+        )
+    return 0
+
+
 def main() -> int:
     """Parse arguments and dispatch."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -661,7 +735,11 @@ def main() -> int:
     seed.add_argument("--days", type=int, default=10)
     seed.add_argument("--entities", type=int, default=20)
 
+    sub.add_parser("roles", help="CREATE ROLE statements for roles named in dump SQL on stdin")
+
     args = parser.parse_args()
+    if args.command == "roles":
+        return cmd_roles(args)
     handler = cmd_run if args.command == "run" else cmd_seed
     return asyncio.run(handler(args))
 

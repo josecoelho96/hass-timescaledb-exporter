@@ -15,6 +15,8 @@
 #   PORT=N           host port, bound to 127.0.0.1 (default 55432)
 #   NAME=...         container name (default ha-tsdb-prod-check)
 #   PG_EXTRA_ARGS    extra "-c key=value" server args, e.g. to mirror production
+#   MIGRATE_AS=...   owner (default): run migrations as the role owning schema_migrations;
+#                    owner-superuser: same role, made a superuser; superuser: as postgres
 #   PYTHON=...       interpreter with asyncpg (default .venv/bin/python)
 #
 # Privacy: nothing here prints row contents. pg_restore's own log stays inside
@@ -144,9 +146,20 @@ restore_template() {
     psql_c "$TEMPLATE_DB" "SELECT timescaledb_pre_restore()" >/dev/null
     docker cp "$dump" "$CTR:/tmp/prodcheck.dump" >/dev/null
     docker exec -u root "$CTR" chmod 644 /tmp/prodcheck.dump
+
+    # Create the roles the dump refers to (as NOLOGIN, no password), so objects keep
+    # their production owners and TimescaleDB's job table, whose owner column is a
+    # regrole, loads. The SQL goes straight from pg_restore to psql; nothing is printed.
+    docker exec "$CTR" sh -c "pg_restore --schema-only -f - /tmp/prodcheck.dump; \
+        pg_restore --data-only -n _timescaledb_config -t bgw_job -f - /tmp/prodcheck.dump" \
+        2>/dev/null \
+        | "$PYTHON" "$REPO_ROOT/scripts/prod_check.py" roles \
+        | docker exec -i "$CTR" psql -U postgres -X -q -v ON_ERROR_STOP=1 -d postgres >/dev/null
+    log "roles from the dump: $(psql_c postgres "SELECT count(*) FROM pg_roles WHERE rolname !~ '^pg_' AND rolname <> 'postgres'")"
+
     local rc=0
     docker exec "$CTR" sh -c \
-        "pg_restore -U postgres -d $TEMPLATE_DB --no-owner --no-privileges --jobs=$RESTORE_JOBS \
+        "pg_restore -U postgres -d $TEMPLATE_DB --jobs=$RESTORE_JOBS \
          /tmp/prodcheck.dump >/tmp/prodcheck-restore.log 2>&1" || rc=$?
     docker exec -u root "$CTR" rm -f /tmp/prodcheck.dump
     psql_c "$TEMPLATE_DB" "SELECT timescaledb_post_restore()" >/dev/null
@@ -190,6 +203,10 @@ cmd_run() {
     dump="$(abspath "$dump")"
     check_outside_repo "$dump"
     [[ -x "$PYTHON" ]] || die "python not found at $PYTHON (run 'make install' or set PYTHON=)"
+    case "${MIGRATE_AS:-owner}" in
+        owner|owner-superuser|superuser) ;;
+        *) die "MIGRATE_AS must be owner, owner-superuser or superuser" ;;
+    esac
 
     start_container "$NAME" "$PORT"
     trap cleanup_run EXIT
@@ -198,12 +215,36 @@ cmd_run() {
     CLONE_DB="prodcheck_run_$(date +%Y%m%d_%H%M%S)"
     log "cloning $TEMPLATE_DB into $CLONE_DB"
     local started=$SECONDS
-    psql_c postgres "CREATE DATABASE $CLONE_DB TEMPLATE $TEMPLATE_DB" >/dev/null
+    # FILE_COPY copies the files directly; the default (WAL_LOG) also writes the
+    # whole database to WAL (for a 6 GB copy: ~42 minutes, against ~19).
+    psql_c postgres "CREATE DATABASE $CLONE_DB TEMPLATE $TEMPLATE_DB STRATEGY FILE_COPY" >/dev/null
     log "clone took $((SECONDS - started))s"
 
+    # Run migrations as the role that applied the earlier ones (the integration's
+    # database user in production), not as a superuser, so permission problems
+    # show up here. MIGRATE_AS=owner-superuser makes that role a superuser first
+    # (matching a production user that is one); MIGRATE_AS=superuser uses postgres.
+    local password user=postgres owner mode="${MIGRATE_AS:-owner}"
+    password="$(container_password)"
+    owner="$(psql_c "$CLONE_DB" "SELECT t.tableowner FROM pg_tables t WHERE t.schemaname = 'public' AND t.tablename = 'schema_migrations' AND t.tableowner <> 'postgres'")"
+    if [[ -n "$owner" && "$mode" != "superuser" ]]; then
+        local attrs="LOGIN NOSUPERUSER"
+        [[ "$mode" == "owner-superuser" ]] && attrs="LOGIN SUPERUSER"
+        printf '%s\n' "ALTER ROLE :\"r\" $attrs PASSWORD :'pw';" \
+            | docker exec -i "$CTR" psql -U postgres -X -q -v ON_ERROR_STOP=1 -d postgres \
+                -v r="$owner" -v pw="$password" >/dev/null
+        # pg_dump does not record the database owner. Make the role own the clone, as
+        # it most likely owns the production database (since PostgreSQL 15 only the
+        # owner may create tables in schema public by default).
+        printf '%s\n' "ALTER DATABASE :\"db\" OWNER TO :\"r\";" \
+            | docker exec -i "$CTR" psql -U postgres -X -q -v ON_ERROR_STOP=1 -d postgres \
+                -v r="$owner" -v db="$CLONE_DB" >/dev/null
+        user="$owner"
+    fi
+
     log "checkout: $(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD) @ $(git -C "$REPO_ROOT" rev-parse --short HEAD)"
-    "$PYTHON" "$REPO_ROOT/scripts/prod_check.py" run \
-        --dsn "postgresql://postgres:$(container_password)@127.0.0.1:$PORT/$CLONE_DB"
+    PGUSER="$user" PGPASSWORD="$password" "$PYTHON" "$REPO_ROOT/scripts/prod_check.py" run \
+        --dsn "postgresql://127.0.0.1:$PORT/$CLONE_DB"
 }
 
 cmd_synthetic_dump() {
@@ -217,9 +258,13 @@ cmd_synthetic_dump() {
     local port=$((PORT + 1))
     start_container "$NAME-synth" "$port"
     trap 'remove_container "$CTR"' EXIT
-    psql_c postgres "CREATE DATABASE homeassistant" >/dev/null
+    # Like production, the data belongs to an ordinary role, not to postgres.
+    local password
+    password="$(container_password)"
+    psql_c postgres "CREATE ROLE ha_writer LOGIN PASSWORD '$password'" >/dev/null
+    psql_c postgres "CREATE DATABASE homeassistant OWNER ha_writer" >/dev/null
     "$PYTHON" "$REPO_ROOT/scripts/prod_check.py" seed \
-        --dsn "postgresql://postgres:$(container_password)@127.0.0.1:$port/homeassistant" \
+        --dsn "postgresql://ha_writer:$password@127.0.0.1:$port/homeassistant" \
         --max-version "${MAX_VERSION:-7}" --days "${DAYS:-10}"
     docker exec "$CTR" pg_dump -U postgres -Fc -d homeassistant -f /tmp/synthetic.dump 2>/dev/null
     docker cp "$CTR:/tmp/synthetic.dump" "$out" >/dev/null
