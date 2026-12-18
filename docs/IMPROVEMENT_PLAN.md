@@ -372,7 +372,7 @@ ON CONFLICT (entity_id, time) DO NOTHING;
 
 ### 2.4 Queue, batching and flush (fixes B1, B5)
 
-- Replace `asyncio.Queue` with a `collections.deque`, plus a manual capacity check (`max_queue_size`, default 10000).
+- Replace `asyncio.Queue` with a `collections.deque`, plus a manual capacity check (`max_queue_size`, default 50000; raised from the original 10000 during WP2: about 0.5 KB per typical queued event, so roughly 25 MB worst case. WP4 should revisit it once the spool exists).
 - `batch_size` = **rows per statement**. Change the default from 50 to 500; the options flow allows 1–5000.
 - Flush loop:
   - Wake every `flush_interval` seconds, **or** early when the queue reaches `batch_size` (use an `asyncio.Event` that `enqueue` sets).

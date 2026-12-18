@@ -7,6 +7,8 @@ import time
 
 import asyncpg
 
+from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
+
 # A TimescaleDB job runs in a background worker whose backend_type is the job's
 # application name, e.g. "Refresh Continuous Aggregate Policy [1002]".
 _RUNNING_JOBS_SQL = """
@@ -47,3 +49,24 @@ async def pause_policy_jobs(conn: asyncpg.Connection) -> None:
         "WHERE proc_schema = '_timescaledb_functions'"
     )
     await wait_for_running_jobs(conn)
+
+
+async def migrate(manager: MigrationManager, attempts: int = 3) -> int:
+    """Run ``manager.migrate()``, retrying on deadlock (D1 in the plan).
+
+    On a fresh DB the V005 refresh jobs start as soon as V005 commits and can
+    deadlock with V007's ALTER MATERIALIZED VIEW. A failed migration rolls back
+    as a whole and earlier ones stay committed, so a retry is safe. Returns the
+    number of migrations applied across all attempts, like ``migrate()``.
+    """
+    await manager.initialize()
+    before = len(await manager.get_applied_versions())
+    for attempt in range(1, attempts + 1):
+        try:
+            await manager.migrate()
+            break
+        except asyncpg.DeadlockDetectedError:
+            if attempt == attempts:
+                raise
+            await asyncio.sleep(0.5)
+    return len(await manager.get_applied_versions()) - before

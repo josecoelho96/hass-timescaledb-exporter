@@ -14,9 +14,21 @@ All notable changes to this project will be documented in this file.
   - New `ha_dead_letter` and `ha_backfill_progress` tables (used by upcoming work).
   - Continuous aggregates recreated on the new table with a `sum_value` column, and `ha_state_changes_*` now skip attribute-only updates (`is_state_change = FALSE`).
 - `db/sql.py` module holding runtime SQL statements, and the `Origin` enum.
+- **Writer rewrite for schema v2** — WP2 of the v0.2.0 plan:
+  - Each batch is written in one atomic, idempotent statement (`ON CONFLICT (entity_id, time) DO NOTHING`) that also stores deduplicated attributes in `ha_state_attributes`, plus `is_state_change` and `origin`. Duplicates are counted in a new `total_duplicates` stat.
+  - Transient errors (connection lost, timeouts, DB restarting, …) are retried forever with capped, jittered exponential backoff (1 s → 60 s). The batch stays queued until it's written, so events are only lost if the queue overflows.
+  - Poison isolation: a row that can never be written is found by bisecting the batch and moved to `ha_dead_letter` (new `total_dead_lettered` stat); the rest of the batch is written.
+  - Writer states `starting`, `connected`, `retrying` and `disconnected` (after 60 s of failures). Failures are logged once at WARNING plus on each state change, not on every attempt.
+  - `drain(timeout)` writes what it can and returns what's left instead of dropping it; `stop()` uses it.
+  - The flush loop writes as soon as a full batch is queued instead of waiting for the next interval.
 
 ### Fixed
 
+- A failed write no longer drops the batch after about 3 seconds (B2), and the CHANGELOG's old 1/2/4 s claim is gone with it.
+- `stop()` no longer writes at most `batch_size × 10` rows and silently loses the rest (B1, partly: what can't be written within 10 s is still lost until the disk spool lands).
+- Entity metadata is upserted in one statement per flush, only after a successful write, and only for entities whose metadata changed (or every 10 minutes). Unavailable/unknown states no longer overwrite it, and a field can now be cleared (B3).
+- NaN and ±Infinity states store a NULL `state_numeric`, and NaN/Infinity in attributes become `null` instead of failing the batch (B6).
+- `\x00` in states, entity ids, context ids and attributes is removed instead of failing the batch (B7).
 - V008 no longer fails forever when a user has dropped one of the v1 continuous aggregates by hand: the renames use `IF EXISTS` and the policy removals check the view exists (D4).
 - The minimum Home Assistant version is now declared as 2024.4.0 instead of 2024.1.0. The integration never worked on older versions: the config flow failed to load because `ConfigFlowResult` doesn't exist there.
 - Integration tests: migrations retry on the V005/V007 job deadlock on a fresh DB (D1), and the cleanup fixture waits for running TimescaleDB jobs before dropping objects (D2).
@@ -24,9 +36,9 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.
+- The in-memory write queue now holds 50,000 state changes instead of 10,000, so it covers longer database outages (about 40 minutes at 20 events/s) before events are dropped. A typical queued event takes about 0.5 KB.
 - Docker Compose and CI pin TimescaleDB to `timescale/timescaledb-ha:pg18.7-ts2.32.3`, matching production.
-
-> **Not releasable on its own:** the writer still targets the v1 `ha_states` layout. Don't release until the writer rewrite (WP2) is merged.
 
 ## [0.1.1] - 2026-03-19
 

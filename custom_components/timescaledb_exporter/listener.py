@@ -41,6 +41,7 @@ def async_setup_listener(
 
         state_str = new_state.state
         attributes = dict(new_state.attributes) if new_state.attributes else {}
+        old_state = event.data.get("old_state")
 
         state_change = StateChange(
             time=new_state.last_updated,
@@ -49,6 +50,7 @@ def async_setup_listener(
             state_numeric=parse_state_numeric(state_str),
             attributes=attributes,
             context_id=new_state.context.id if new_state.context else None,
+            is_state_change=old_state is None or old_state.state != state_str,
         )
 
         exporter.enqueue(state_change)

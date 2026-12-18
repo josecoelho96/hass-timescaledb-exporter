@@ -126,3 +126,21 @@ async def test_context_id_captured(hass: HomeAssistant, mock_exporter: MagicMock
     assert state_change.context_id is not None
 
     unsub()
+
+
+async def test_is_state_change(hass: HomeAssistant, mock_exporter: MagicMock) -> None:
+    """is_state_change is True for a new or changed state, False for attribute-only updates."""
+    unsub = async_setup_listener(hass, mock_exporter)
+
+    hass.states.async_set("sensor.power", "10", {"a": 1})
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.power", "10", {"a": 2})
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.power", "11", {"a": 2})
+    await hass.async_block_till_done()
+
+    flags = [c.args[0].is_state_change for c in mock_exporter.enqueue.call_args_list]
+    assert flags == [True, False, True]
+    assert all(c.args[0].origin == "live" for c in mock_exporter.enqueue.call_args_list)
+
+    unsub()
