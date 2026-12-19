@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -11,6 +11,17 @@ import pytest
 def auto_enable_custom_integrations(enable_custom_integrations):
     """Enable custom integrations defined in the test dir."""
     yield
+
+
+@pytest.fixture(autouse=True)
+def isolated_spool_directory(tmp_path):
+    """Give each test its own disk spool directory (the HA test config is shared)."""
+    spool_dir = str(tmp_path / "spool")
+    with patch(
+        "custom_components.timescaledb_exporter.spool_directory",
+        return_value=spool_dir,
+    ):
+        yield spool_dir
 
 
 @pytest.fixture

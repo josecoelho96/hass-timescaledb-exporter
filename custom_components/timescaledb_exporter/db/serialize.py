@@ -103,8 +103,12 @@ def json_dumps(obj: Any) -> str:
     return json.dumps(cleaned, allow_nan=False, default=_default)
 
 
-def serialize_attributes(attributes: dict[str, Any] | None) -> str | None:
-    """Serialize state attributes for ``WRITE_STATES_SQL`` (None stays None)."""
-    if attributes is None:
-        return None
+def serialize_attributes(attributes: dict[str, Any] | str | None) -> str | None:
+    """Serialize state attributes for ``WRITE_STATES_SQL`` (None stays None).
+
+    A string is JSON text that was already serialized (an item replayed from
+    the disk spool) and is returned as is.
+    """
+    if attributes is None or isinstance(attributes, str):
+        return attributes
     return json_dumps(attributes)
