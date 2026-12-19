@@ -5,7 +5,7 @@ name: hass-timescaledb-exporter-e2e
 
 services:
   homeassistant:
-    image: ghcr.io/home-assistant/home-assistant:2026.3.2
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2
     ports:
       - "127.0.0.1:18123:8123"
     volumes:

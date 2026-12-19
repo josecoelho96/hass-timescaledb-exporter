@@ -154,7 +154,7 @@ A pre-built Grafana dashboard is included in `grafana/dashboard.json`.
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.14 (the integration itself runs on Python 3.12+; the test suite needs 3.14 to run against a current Home Assistant)
 - Docker & Docker Compose
 - VS Code with Dev Containers extension (optional)
 
@@ -194,7 +194,7 @@ pre-commit run --all-files
 ### DevContainer
 
 Open the repo in VS Code and select **Reopen in Container** when prompted. The devcontainer:
-- Installs Python 3.12 with all dev dependencies in a virtual environment
+- Installs Python 3.14 with all dev dependencies in a virtual environment
 - Has Docker-in-Docker for running TimescaleDB
 - Forwards ports 8123 (HA) and 5432 (TimescaleDB)
 

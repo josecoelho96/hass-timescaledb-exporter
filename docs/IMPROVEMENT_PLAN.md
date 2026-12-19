@@ -314,14 +314,14 @@ These are **mandatory**, because the design depends on them.
 ```python
 @dataclass(frozen=True, slots=True)
 class StateChange:
-    time: datetime            # new_state.last_updated
+    time: datetime  # new_state.last_updated
     entity_id: str
     state: str | None
     state_numeric: float | None
     attributes: dict[str, Any] | None
     context_id: str | None
-    is_state_change: bool | None   # NEW: old_state is None or old_state.state != new_state.state
-    origin: Origin = Origin.LIVE   # NEW
+    is_state_change: bool | None  # NEW: old_state is None or old_state.state != new_state.state
+    origin: Origin = Origin.LIVE  # NEW
 ```
 
 In `listener.py`, compute `is_state_change` from `event.data.get("old_state")`.
