@@ -70,3 +70,104 @@ async def migrate(manager: MigrationManager, attempts: int = 3) -> int:
                 raise
             await asyncio.sleep(0.5)
     return len(await manager.get_applied_versions()) - before
+
+
+async def clean_db(dsn: str) -> None:
+    """Drop all test objects using a raw connection (no custom codecs)."""
+    conn = await asyncpg.connect(dsn=dsn)
+    try:
+        # Disable scheduled background jobs to avoid deadlocks on DROP
+        try:
+            jobs = await conn.fetch(
+                "SELECT job_id FROM timescaledb_information.jobs "
+                "WHERE proc_schema = '_timescaledb_functions'"
+            )
+            for job in jobs:
+                await conn.execute("SELECT alter_job($1, scheduled => false)", job["job_id"])
+        except (asyncpg.UndefinedTableError, asyncpg.UndefinedFunctionError):
+            pass
+
+        # Unscheduling doesn't stop a run already in progress: wait for it
+        # to finish before dropping the objects it works on (D2).
+        await wait_for_running_jobs(conn)
+
+        await conn.execute("DROP VIEW IF EXISTS ha_states_with_attributes CASCADE")
+
+        # Drop continuous aggregates top-down (CASCADE removes their policies),
+        # both the v2 ones and the *_legacy ones renamed by V008.
+        for suffix in ("", "_legacy"):
+            for view in (
+                "ha_state_changes_daily",
+                "ha_state_changes_hourly",
+                "ha_states_daily",
+                "ha_states_hourly",
+                "ha_states_5min",
+            ):
+                await conn.execute(f"DROP MATERIALIZED VIEW IF EXISTS {view}{suffix} CASCADE")
+        for table in (
+            "ha_states",
+            "ha_states_legacy",
+            "ha_state_attributes",
+            "ha_dead_letter",
+            "ha_backfill_progress",
+            "ha_entity_metadata",
+            "schema_migrations",
+        ):
+            await conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+    finally:
+        await conn.close()
+
+
+class OutageProxy:
+    """TCP proxy in front of PostgreSQL that can simulate the server going away."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self._server: asyncio.Server | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+        self.down = False
+        self.port = 0
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def close(self) -> None:
+        self.cut()
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+
+    def cut(self) -> None:
+        """Drop every open connection and refuse new ones until restore()."""
+        self.down = True
+        for writer in list(self._writers):
+            writer.transport.abort()
+        self._writers.clear()
+
+    def restore(self) -> None:
+        self.down = False
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.down:
+            writer.transport.abort()
+            return
+        try:
+            up_reader, up_writer = await asyncio.open_connection(*self._target)
+        except OSError:
+            writer.transport.abort()
+            return
+        self._writers.update((writer, up_writer))
+
+        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+            try:
+                while data := await src.read(65536):
+                    dst.write(data)
+                    await dst.drain()
+            except (OSError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                dst.transport.abort()
+
+        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+        self._writers.difference_update((writer, up_writer))

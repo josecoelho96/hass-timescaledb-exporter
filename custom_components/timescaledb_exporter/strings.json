@@ -12,6 +12,26 @@
           "password": "Password",
           "ssl": "Use SSL"
         }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate with TimescaleDB",
+        "description": "TimescaleDB at {host} rejected the stored credentials for database {database}. Enter a username and password that can connect. State changes are queued in memory until then.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure the TimescaleDB connection",
+        "description": "Change the connection details. Leave the password empty to keep the current one.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "database": "Database name",
+          "username": "Username",
+          "password": "Password",
+          "ssl": "Use SSL"
+        }
       }
     },
     "error": {
@@ -21,7 +41,9 @@
       "unknown": "An unexpected error occurred."
     },
     "abort": {
-      "already_configured": "This database is already configured."
+      "already_configured": "This database is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "The connection details were updated."
     }
   },
   "options": {

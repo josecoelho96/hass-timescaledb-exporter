@@ -18,7 +18,7 @@ from custom_components.timescaledb_exporter.db import writer as writer_module
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 from custom_components.timescaledb_exporter.db.writer import StateChange, TimescaleExporter
 
-from .helpers import migrate
+from .helpers import OutageProxy, migrate
 
 pytestmark = pytest.mark.integration
 
@@ -206,61 +206,6 @@ async def test_metadata_upsert_can_clear_fields(migrated: asyncpg.Pool) -> None:
 
 
 # ── No data loss across a database outage ────────────────────────────────────
-
-
-class OutageProxy:
-    """TCP proxy in front of PostgreSQL that can simulate the server going away."""
-
-    def __init__(self, host: str, port: int) -> None:
-        self._target = (host, port)
-        self._server: asyncio.Server | None = None
-        self._writers: set[asyncio.StreamWriter] = set()
-        self.down = False
-        self.port = 0
-
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
-
-    async def close(self) -> None:
-        self.cut()
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
-
-    def cut(self) -> None:
-        """Drop every open connection and refuse new ones until restore()."""
-        self.down = True
-        for writer in list(self._writers):
-            writer.transport.abort()
-        self._writers.clear()
-
-    def restore(self) -> None:
-        self.down = False
-
-    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self.down:
-            writer.transport.abort()
-            return
-        try:
-            up_reader, up_writer = await asyncio.open_connection(*self._target)
-        except OSError:
-            writer.transport.abort()
-            return
-        self._writers.update((writer, up_writer))
-
-        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
-            try:
-                while data := await src.read(65536):
-                    dst.write(data)
-                    await dst.drain()
-            except (OSError, asyncio.IncompleteReadError):
-                pass
-            finally:
-                dst.transport.abort()
-
-        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
-        self._writers.difference_update((writer, up_writer))
 
 
 @pytest.fixture

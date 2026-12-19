@@ -47,7 +47,7 @@ Migration files are immutable once released, because the checksum is stored in `
 - All file I/O must run in the executor (`hass.async_add_executor_job`). Never block the event loop.
 - Background tasks must use `entry.async_create_background_task(hass, coro, name)` so HA cancels them on unload.
 - Add new user-facing strings to **both** `strings.json` and `translations/en.json`.
-- The integration-test cleanup fixture (`tests/integration/conftest.py::_clean_db`) has to drop every new table, view, function and cagg a WP introduces, including the `*_legacy` objects.
+- The integration-test cleanup (`tests/integration/helpers.py::clean_db`, called by the `db_pool` fixture in `conftest.py`) has to drop every new table, view, function and cagg a WP introduces, including the `*_legacy` objects.
 
 ### 0.4 Decisions already made (do not revisit)
 

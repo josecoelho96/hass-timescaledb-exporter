@@ -24,6 +24,8 @@ async def async_get_config_entry_diagnostics(
     # Gather database stats (best-effort)
     db_info: dict[str, Any] = {}
     try:
+        if pool is None:
+            raise RuntimeError(f"not connected (supervisor state: {runtime.supervisor.state})")
         async with pool.acquire() as conn:
             # Schema version
             row = await conn.fetchrow(
@@ -65,7 +67,9 @@ async def async_get_config_entry_diagnostics(
     return {
         "config_entry": async_redact_data(dict(entry.data), REDACT_KEYS),
         "options": dict(entry.options),
+        "supervisor": {"state": str(runtime.supervisor.state)},
         "exporter": {
+            "state": str(exporter.state),
             "queue_size": exporter.queue_size,
             "total_writes": exporter.stats.total_writes,
             "total_dropped": exporter.stats.total_dropped,
@@ -76,10 +80,14 @@ async def async_get_config_entry_diagnostics(
             ),
         },
         "database": db_info,
-        "pool": {
-            "size": pool.get_size(),
-            "free_size": pool.get_idle_size(),
-            "min_size": pool.get_min_size(),
-            "max_size": pool.get_max_size(),
-        },
+        "pool": (
+            {
+                "size": pool.get_size(),
+                "free_size": pool.get_idle_size(),
+                "min_size": pool.get_min_size(),
+                "max_size": pool.get_max_size(),
+            }
+            if pool is not None
+            else None
+        ),
     }

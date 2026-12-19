@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import asyncpg
+from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.timescaledb_exporter.config_flow import TimescaleDBNotInstalled
@@ -189,3 +192,165 @@ async def test_options_flow_saves_data(hass: HomeAssistant, mock_config_data: di
     assert result["data"]["excluded_domains"] == ["automation", "script"]
     assert result["data"]["compression_after_days"] == 14
     assert result["data"]["retention_raw_days"] == 180
+
+
+# ── Auth errors, reauth and reconfigure (WP3) ───────────────────────────────
+
+VALIDATE = "custom_components.timescaledb_exporter.config_flow.validate_connection"
+SETUP_ENTRY = "custom_components.timescaledb_exporter.async_setup_entry"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.InvalidPasswordError("password authentication failed"),
+        asyncpg.InvalidAuthorizationSpecificationError('role "x" does not exist'),
+    ],
+)
+async def test_flow_user_invalid_auth(
+    hass: HomeAssistant, mock_config_data: dict, error: Exception
+) -> None:
+    """Auth errors are reported as invalid_auth, not cannot_connect."""
+    with patch(VALIDATE, side_effect=error):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input=mock_config_data
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
+
+
+@pytest.fixture
+def entry(hass: HomeAssistant, mock_config_data: dict) -> MockConfigEntry:
+    """Return a config entry added to hass (not set up)."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="TimescaleDB (localhost)",
+        unique_id="localhost:5432/homeassistant",
+        data=mock_config_data,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def _start(hass: HomeAssistant, entry: MockConfigEntry, source: str):
+    return await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": source, "entry_id": entry.entry_id},
+        data=dict(entry.data),
+    )
+
+
+async def test_reauth_flow_updates_credentials(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Reauth asks for username and password, validates, updates and reloads."""
+    result = await _start(hass, entry, SOURCE_REAUTH)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+    assert result["description_placeholders"]["host"] == "localhost"
+    assert result["description_placeholders"]["database"] == "homeassistant"
+
+    with (
+        patch(VALIDATE, return_value=None) as validate,
+        patch(SETUP_ENTRY, return_value=True) as setup,
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input={"username": "exporter", "password": "new"}
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["username"] == "exporter"
+    assert entry.data["password"] == "new"
+    assert entry.data["host"] == "localhost"
+    validate.assert_awaited_once()
+    assert validate.await_args.args[0]["host"] == "localhost"
+    assert setup.called  # entry reloaded
+
+
+async def test_reauth_flow_shows_errors(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """A rejected password keeps the form open and leaves the entry unchanged."""
+    result = await _start(hass, entry, SOURCE_REAUTH)
+    with patch(VALIDATE, side_effect=asyncpg.InvalidPasswordError("nope")):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input={"username": "postgres", "password": "wrong"}
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert entry.data["password"] == "postgres"
+
+
+async def test_reconfigure_flow_updates_entry(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Reconfigure changes connection details; an empty password keeps the old one."""
+    result = await _start(hass, entry, SOURCE_RECONFIGURE)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+
+    # Prefilled from the entry, except the password.
+    suggested = {
+        str(key): key.description.get("suggested_value")
+        for key in result["data_schema"].schema
+        if key.description
+    }
+    assert suggested["host"] == "localhost"
+    assert suggested["username"] == "postgres"
+    assert "password" not in suggested
+
+    new_data = {
+        "host": "db.lan",
+        "port": 5433,
+        "database": "ha",
+        "username": "postgres",
+        "ssl": True,
+    }
+    with (
+        patch(VALIDATE, return_value=None) as validate,
+        patch(SETUP_ENTRY, return_value=True),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input=new_data
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert validate.await_args.args[0]["password"] == "postgres"
+    assert entry.data == {**new_data, "password": "postgres"}
+    assert entry.unique_id == "db.lan:5433/ha"
+    assert entry.title == "TimescaleDB (db.lan)"
+
+
+async def test_reconfigure_flow_new_password(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """A password typed in reconfigure replaces the stored one."""
+    result = await _start(hass, entry, SOURCE_RECONFIGURE)
+    with patch(VALIDATE, return_value=None), patch(SETUP_ENTRY, return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            user_input={**entry.data, "password": "rotated"},
+        )
+        await hass.async_block_till_done()
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["password"] == "rotated"
+
+
+async def test_reconfigure_flow_shows_errors(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """A connection failure keeps the form open with what the user typed."""
+    result = await _start(hass, entry, SOURCE_RECONFIGURE)
+    with patch(VALIDATE, side_effect=OSError("refused")):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            user_input={**entry.data, "host": "wrong.lan", "password": ""},
+        )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    suggested = {
+        str(key): key.description.get("suggested_value")
+        for key in result["data_schema"].schema
+        if key.description
+    }
+    assert suggested["host"] == "wrong.lan"
+    assert entry.data["host"] == "localhost"

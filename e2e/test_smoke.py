@@ -149,7 +149,12 @@ class Stack:
         """Wait until ``entity_id`` has ``count`` rows in ha_states."""
 
         def check() -> list[asyncpg.Record] | None:
-            rows = self.fetch(ROWS_SQL, entity_id)
+            try:
+                rows = self.fetch(ROWS_SQL, entity_id)
+            except asyncpg.UndefinedTableError:
+                # Setup doesn't wait for the database (WP3): the entry is
+                # loaded before the background migration creates the tables.
+                return None
             return rows if len(rows) >= count else None
 
         try:
