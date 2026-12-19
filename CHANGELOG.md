@@ -44,6 +44,7 @@ All notable changes to this project will be documented in this file.
 - NaN and ±Infinity states store a NULL `state_numeric`, and NaN/Infinity in attributes become `null` instead of failing the batch (B6).
 - `\x00` in states, entity ids, context ids and attributes is removed instead of failing the batch (B7).
 - V008 no longer fails forever when a user has dropped one of the v1 continuous aggregates by hand: the renames use `IF EXISTS` and the policy removals check the view exists (D4).
+- Stopping the exporter while it was moving queued state changes to the disk spool no longer spools them a second time. The write to disk finished, but the items stayed queued and were spooled again as leftovers (the database stayed correct, since replay skips duplicates).
 - Integration tests: migrations retry on the V005/V007 job deadlock on a fresh DB (D1), and the cleanup fixture waits for running TimescaleDB jobs before dropping objects (D2).
 - `ha_states_hourly` and `ha_states_daily` `avg_value` is now weighted by sample count instead of being an unweighted mean of means (B4).
 

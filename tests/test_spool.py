@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -452,6 +453,37 @@ async def test_writer_does_not_spool_while_retrying(tmp_path: Path) -> None:
     finally:
         db.fail_forever = False
         await exporter.stop(drain_timeout=0)
+
+
+async def test_stop_during_a_spool_write_spools_nothing_twice(tmp_path: Path) -> None:
+    """stop() cancelling the flush loop mid-append doesn't return what's on disk."""
+    spool = make_spool(tmp_path)
+    await spool.load()
+    started, release = threading.Event(), threading.Event()
+    real_append = spool._append
+
+    def slow_append(items: list[Any]) -> int:
+        started.set()
+        release.wait(5)
+        return real_append(items)
+
+    spool._append = slow_append  # type: ignore[method-assign]
+    exporter = TimescaleExporter(
+        pool=None, batch_size=10, flush_interval=0.01, max_queue_size=100, spool=spool
+    )
+    for i in range(50):
+        exporter.enqueue(sc(seq=i))
+    await exporter.start()
+    await wait_for(started.is_set)
+
+    stopping = asyncio.create_task(exporter.stop(drain_timeout=0))
+    await asyncio.sleep(0.05)  # stop() has cancelled the flush loop by now
+    release.set()
+    leftover = await stopping
+
+    assert exporter.stats.total_spooled == 40
+    assert spool.pending_records == 40
+    assert [i.time for i in leftover] == [sc(seq=i).time for i in range(40, 50)]
 
 
 async def test_spool_disabled_drops_the_oldest_in_memory(tmp_path: Path) -> None:
