@@ -75,6 +75,11 @@ async def async_get_config_entry_diagnostics(
             "total_dropped": exporter.stats.total_dropped,
             "total_errors": exporter.stats.total_errors,
             "queue_high_watermark": exporter.stats.queue_high_watermark,
+            "total_spooled": exporter.stats.total_spooled,
+            "total_replayed": exporter.stats.total_replayed,
+            "spool_pending": exporter.stats.spool_pending,
+            "spool_bytes": exporter.stats.spool_bytes,
+            "spool_corrupt_records": runtime.spool.corrupt_records,
             "last_flush_at": (
                 exporter.stats.last_flush_at.isoformat() if exporter.stats.last_flush_at else None
             ),

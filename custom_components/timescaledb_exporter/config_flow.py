@@ -37,6 +37,7 @@ from .const import (
     CONF_RETENTION_DAILY_DAYS,
     CONF_RETENTION_HOURLY_DAYS,
     CONF_RETENTION_RAW_DAYS,
+    CONF_SPOOL_MAX_MB,
     CONF_SSL,
     DEFAULT_BATCH_SIZE,
     DEFAULT_COMPRESSION_AFTER_DAYS,
@@ -46,9 +47,12 @@ from .const import (
     DEFAULT_RETENTION_DAILY_DAYS,
     DEFAULT_RETENTION_HOURLY_DAYS,
     DEFAULT_RETENTION_RAW_DAYS,
+    DEFAULT_SPOOL_MAX_MB,
     DOMAIN,
     MAX_BATCH_SIZE,
+    MAX_SPOOL_MAX_MB,
     MIN_BATCH_SIZE,
+    MIN_SPOOL_MAX_MB,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -290,6 +294,7 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                 CONF_RETENTION_HOURLY_DAYS,
                 CONF_RETENTION_DAILY_DAYS,
                 CONF_CHUNK_INTERVAL_HOURS,
+                CONF_SPOOL_MAX_MB,
             ):
                 if key in user_input:
                     user_input[key] = int(user_input[key])
@@ -349,6 +354,18 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                     default=current.get(CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS),
                 ): NumberSelector(
                     NumberSelectorConfig(min=0, max=3650, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Optional(
+                    CONF_SPOOL_MAX_MB,
+                    default=current.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=MIN_SPOOL_MAX_MB,
+                        max=MAX_SPOOL_MAX_MB,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="MiB",
+                    )
                 ),
             }
         )

@@ -63,3 +63,18 @@ ON CONFLICT (entity_id) DO UPDATE SET
 INSERT_DEAD_LETTER_SQL = (
     "INSERT INTO ha_dead_letter (entity_id, event_time, payload, error) VALUES ($1, $2, $3, $4)"
 )
+
+# Refresh one continuous aggregate over [start, end). CALL can't run inside a
+# transaction, so it's executed on its own (db/aggregates.py).
+REFRESH_CAGG_SQL = (
+    "CALL refresh_continuous_aggregate($1::regclass, $2::timestamptz, $3::timestamptz)"
+)
+
+# Continuous aggregates in refresh order: each one before those built on it.
+CAGG_REFRESH_ORDER = (
+    "ha_states_5min",
+    "ha_states_hourly",
+    "ha_states_daily",
+    "ha_state_changes_hourly",
+    "ha_state_changes_daily",
+)

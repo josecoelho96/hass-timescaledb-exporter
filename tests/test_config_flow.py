@@ -179,10 +179,13 @@ async def test_options_flow_saves_data(hass: HomeAssistant, mock_config_data: di
             "retention_raw_days": 180,
             "retention_hourly_days": 365,
             "retention_daily_days": 0,
+            "spool_max_mb": 1024.0,
         },
     )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["spool_max_mb"] == 1024
+    assert isinstance(result["data"]["spool_max_mb"], int)
     assert result["data"]["batch_size"] == 200
     assert result["data"]["flush_interval"] == 10
     assert result["data"]["excluded_entity_globs"] == [

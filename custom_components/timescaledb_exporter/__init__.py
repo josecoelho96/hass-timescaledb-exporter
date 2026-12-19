@@ -14,13 +14,16 @@ from .const import (
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
     CONF_FLUSH_INTERVAL,
+    CONF_SPOOL_MAX_MB,
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL,
+    DEFAULT_SPOOL_MAX_MB,
     DOMAIN,  # noqa: F401 - used by HA integration loader
 )
 from .db import TimescaleExporter
 from .db.connection import ConnectionSupervisor
 from .listener import async_setup_listener
+from .spool import DiskSpool, spool_directory
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,10 +40,12 @@ class TimescaleExporterRuntimeData:
         self,
         exporter: TimescaleExporter,
         supervisor: ConnectionSupervisor,
+        spool: DiskSpool,
     ) -> None:
         """Initialize runtime data."""
         self.exporter = exporter
         self.supervisor = supervisor
+        self.spool = spool
 
     @property
     def pool(self) -> asyncpg.Pool | None:
@@ -56,7 +61,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     """
     options = entry.options
 
-    # 1. The exporter starts without a pool (STARTING) and only queues.
+    # 1. The exporter starts without a pool (STARTING) and only queues; items it
+    #    can't hold move to the disk spool (WP4). Spooled items from an earlier
+    #    run are loaded in the background (step 4) and replayed once the
+    #    database is reachable.
+    spool = DiskSpool(
+        hass,
+        spool_directory(hass, entry.entry_id),
+        options.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB) * 1024 * 1024,
+    )
+
     def _request_remigrate() -> None:
         supervisor.request_remigrate()
 
@@ -67,17 +81,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
         excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
         on_undefined_table=_request_remigrate,
+        spool=spool,
     )
     supervisor = ConnectionSupervisor(hass, entry, exporter)
     await exporter.start()
-    entry.runtime_data = TimescaleExporterRuntimeData(exporter=exporter, supervisor=supervisor)
+    entry.runtime_data = TimescaleExporterRuntimeData(
+        exporter=exporter, supervisor=supervisor, spool=spool
+    )
 
     # 2. Cleanup, in order: stop the supervisor, drain the writer, close the pool.
     #    on_unload callbacks run last-registered first, so registering this
     #    before the listener removes the listener before the writer drains.
+    #    What the writer can't write in time goes to the spool (WP6 moves this
+    #    to EVENT_HOMEASSISTANT_FINAL_WRITE).
     async def _async_shutdown() -> None:
         await supervisor.stop()
-        await exporter.stop()
+        leftover = await exporter.stop()
+        if leftover:
+            await exporter.spool_leftovers(leftover)
         await supervisor.close()
 
     entry.async_on_unload(_async_shutdown)
@@ -86,7 +107,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     entry.async_on_unload(async_setup_listener(hass, exporter))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
-    # 4. Connect, migrate and apply policies in the background.
+    # 4. Load the spool and connect, migrate and apply policies, in the
+    #    background: setup doesn't wait for the disk or the database.
+    entry.async_create_background_task(
+        hass, _async_load_spool(spool), "timescaledb_exporter spool load"
+    )
     supervisor.start()
 
     # 5. Forward the sensor platform.
@@ -94,6 +119,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
 
     _LOGGER.info("TimescaleDB Exporter started; connecting to the database in the background")
     return True
+
+
+async def _async_load_spool(spool: DiskSpool) -> None:
+    """Scan the spool left by earlier runs; on failure, run without spooling."""
+    try:
+        await spool.load()
+    except OSError:
+        _LOGGER.exception("Can't read the TimescaleDB disk spool; continuing without it")
+        spool.load_failed = True
+        spool.max_bytes = 0
 
 
 async def _async_options_updated(
@@ -106,6 +141,9 @@ async def _async_options_updated(
     runtime.exporter.update_filters(
         excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
         excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
+    )
+    runtime.exporter.set_spool_max_bytes(
+        options.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB) * 1024 * 1024
     )
 
     # Policies are applied now if the database is ready; otherwise the next

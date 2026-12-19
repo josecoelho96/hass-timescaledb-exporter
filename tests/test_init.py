@@ -441,6 +441,119 @@ async def test_unload_while_connecting(
     mock_pool.close.assert_not_awaited()
 
 
+async def test_unload_with_db_down_spools_queue_and_next_setup_replays_it(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """WP4: events queued while the DB is down survive an unload via the disk spool."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    for i in range(5):
+        hass.states.async_set(f"sensor.spool_{i}", str(i))
+    await hass.async_block_till_done()
+
+    with patch(f"{WRITER}.STOP_DRAIN_TIMEOUT", 0):
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+        await hass.async_block_till_done()
+    # The integration's own sensors are captured too, so there are more than 5.
+    spooled = runtime.spool.pending_records
+    assert spooled >= 5
+    assert runtime.exporter.stats.total_spooled == spooled
+
+    # Next start: the spool is loaded and replayed once the DB is reachable.
+    db.create_pool.side_effect = None
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    runtime = config_entry.runtime_data
+    conn = mock_pool.acquire.return_value.__aenter__.return_value
+    # The spool loads in the background; wait for the replay itself.
+    await _wait_for(lambda: runtime.exporter.stats.total_replayed == spooled)
+    await _wait_for(lambda: runtime.spool.pending_records == 0)
+    written = [
+        entity
+        for call in conn.execute.call_args_list
+        if call.args and call.args[0] == WRITE_STATES_SQL
+        for entity in call.args[2]
+    ]
+    assert {f"sensor.spool_{i}" for i in range(5)} <= set(written)
+    assert runtime.exporter.stats.total_replayed == spooled
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_options_update_changes_the_spool_cap(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    assert runtime.spool.max_bytes == 512 * 1024 * 1024
+
+    hass.config_entries.async_update_entry(
+        config_entry, options={**config_entry.options, "spool_max_mb": 0}
+    )
+    await hass.async_block_till_done()
+    assert runtime.spool.max_bytes == 0
+    assert not runtime.spool.enabled
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_spool_directory_is_per_entry(hass: HomeAssistant) -> None:
+    from custom_components.timescaledb_exporter.spool import spool_directory
+
+    assert spool_directory(hass, "a") != spool_directory(hass, "b")
+    assert spool_directory(hass, "a").endswith("timescaledb_exporter/spool/a")
+
+
+async def test_spool_load_failure_disables_spooling_for_good(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """A spool that can't be loaded stays disabled, even after an options update."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    with patch(
+        "custom_components.timescaledb_exporter.spool.DiskSpool._load",
+        side_effect=PermissionError("denied"),
+    ):
+        await _setup(hass, config_entry)
+        runtime = config_entry.runtime_data
+        await _wait_for(lambda: runtime.spool.load_failed)
+    assert not runtime.spool.enabled
+
+    hass.config_entries.async_update_entry(
+        config_entry, options={**config_entry.options, "spool_max_mb": 100}
+    )
+    await hass.async_block_till_done()
+    assert not runtime.spool.enabled
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_setup_does_not_wait_for_the_spool_to_load(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The listener captures events while the spool is still being scanned."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    release = asyncio.Event()
+
+    async def slow_load(self) -> None:
+        await release.wait()
+
+    with patch("custom_components.timescaledb_exporter.spool.DiskSpool.load", slow_load):
+        await _setup(hass, config_entry)
+        runtime = config_entry.runtime_data
+        hass.states.async_set("sensor.during_load", "1")
+        await hass.async_block_till_done()
+        assert _queued(runtime, "sensor.during_load")
+        release.set()
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
 async def test_diagnostics_without_pool(
     hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
 ) -> None:
@@ -451,6 +564,8 @@ async def test_diagnostics_without_pool(
     diag = await async_get_config_entry_diagnostics(hass, config_entry)
     assert diag["supervisor"] == {"state": "connecting"}
     assert diag["exporter"]["state"] == "starting"
+    assert diag["exporter"]["spool_pending"] == 0
+    assert diag["exporter"]["total_spooled"] == 0
     assert diag["pool"] is None
     assert "not connected" in diag["database"]["error"]
     assert diag["config_entry"]["password"] == "**REDACTED**"

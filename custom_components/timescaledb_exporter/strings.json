@@ -59,7 +59,8 @@
           "compression_after_days": "Compress data after (days)",
           "retention_raw_days": "Keep raw data for (days, 0 = forever)",
           "retention_hourly_days": "Keep hourly aggregates for (days, 0 = forever)",
-          "retention_daily_days": "Keep daily aggregates for (days, 0 = forever)"
+          "retention_daily_days": "Keep daily aggregates for (days, 0 = forever)",
+          "spool_max_mb": "Disk spool size limit (MiB, 0 = disabled)"
         }
       }
     }

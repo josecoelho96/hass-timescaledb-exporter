@@ -27,12 +27,19 @@ All notable changes to this project will be documented in this file.
   - When the database rejects the credentials, Home Assistant starts a re-authentication flow. State changes stay queued meanwhile, and connecting keeps being retried, so the exporter also recovers by itself (and closes the flow) if the credentials start working again, for example once a missing role is created. A `pg_hba.conf` rejection is retried as a connection error instead, since new credentials can't fix it.
   - New **Reconfigure** flow to change the host, port, database, username, password or SSL setting without removing the integration. Leaving the password empty keeps the current one.
   - Diagnostics include the supervisor and writer states, and still work while the database isn't connected.
+- **Disk spool** — WP4 of the v0.2.0 plan:
+  - During a long database outage (writer `disconnected`, or not connected yet at startup), once the write queue is half full, the oldest queued state changes are moved to a spool on local disk (`.storage/timescaledb_exporter/spool/<entry id>/`, one per config entry; append-only, fsynced JSON-lines segments of up to 8 MiB, smaller when the size limit is small). Memory use stays bounded however long the outage lasts.
+  - When the integration is unloaded or Home Assistant stops, whatever couldn't be written in time is saved to the spool instead of being lost. It is written on the next start, once the database is reachable.
+  - Spooled items are replayed once writes succeed again, through the same idempotent write path, so a replay interrupted halfway (a crash, another outage) is simply repeated without duplicates. Live state changes always go first. A segment is deleted only after all its rows are written; corrupt lines are skipped and logged, and a segment that can't be read is renamed to `*.bad` and skipped. The spool is scanned in the background at startup, so setup and event capture don't wait for it. Replayed rows don't update `ha_entity_metadata` (they would overwrite newer values).
+  - After replaying rows older than a day, the continuous aggregates are refreshed over the replayed period (their policies only look back a few days); a failed refresh is retried with backoff.
+  - New option **Disk spool size limit** (`spool_max_mb`, default 512 MiB, 0–10240; 0 disables spooling). When the spool is full, its oldest segment is deleted (counted in `total_dropped`, with a warning).
+  - New stats: `total_spooled`, `total_replayed`, `spool_pending` and `spool_bytes`.
 
 ### Fixed
 
 - The config flow now reports a wrong username or password as "Invalid authentication credentials" instead of "Failed to connect".
 - A failed write no longer drops the batch after about 3 seconds (B2), and the CHANGELOG's old 1/2/4 s claim is gone with it.
-- `stop()` no longer writes at most `batch_size × 10` rows and silently loses the rest (B1, partly: what can't be written within 10 s is still lost until the disk spool lands).
+- `stop()` no longer writes at most `batch_size × 10` rows and silently loses the rest (B1, partly). What can't be written within 10 s now goes to the disk spool.
 - Entity metadata is upserted in one statement per flush, only after a successful write, and only for entities whose metadata changed (or every 10 minutes). Unavailable/unknown states no longer overwrite it, and a field can now be cleared (B3).
 - NaN and ±Infinity states store a NULL `state_numeric`, and NaN/Infinity in attributes become `null` instead of failing the batch (B6).
 - `\x00` in states, entity ids, context ids and attributes is removed instead of failing the batch (B7).
@@ -44,7 +51,8 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.
-- The in-memory write queue now holds 50,000 state changes instead of 10,000, so it covers longer database outages (about 40 minutes at 20 events/s) before events are dropped. A typical queued event takes about 0.5 KB.
+- The in-memory write queue now holds 50,000 state changes instead of 10,000. A typical queued event takes about 0.5 KB. With the disk spool, the queue only needs to absorb bursts; long outages spill to disk.
+- When the in-memory queue is full, the **oldest** queued state change is dropped to make room, instead of the newest.
 - Docker Compose and CI pin TimescaleDB to `timescale/timescaledb-ha:pg18.7-ts2.32.3`, matching production.
 
 ## [0.1.1] - 2026-03-19

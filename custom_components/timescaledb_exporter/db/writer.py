@@ -9,6 +9,9 @@ Guarantees (WP2 in docs/IMPROVEMENT_PLAN.md):
   rewriting a batch after an ambiguous failure is safe.
 - One bad row never drops a batch: on a permanent error the batch is split in
   halves until the bad row is found, and that row goes to ``ha_dead_letter``.
+
+With a disk spool (WP4), a long outage moves queued items to disk instead of
+holding them in memory, and they're replayed once writes succeed again.
 """
 
 from __future__ import annotations
@@ -18,14 +21,15 @@ from collections import deque
 from collections.abc import Callable
 import contextlib
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from fnmatch import fnmatch
 from itertools import islice
+import json
 import logging
 import math
 import random
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 from asyncpg.exceptions import _base as asyncpg_base
@@ -38,8 +42,12 @@ from ..const import (
     Origin,
     WriterState,
 )
+from .aggregates import refresh_aggregates
 from .serialize import json_dumps, sanitize_text, serialize_attributes
 from .sql import INSERT_DEAD_LETTER_SQL, UPSERT_METADATA_SQL, WRITE_STATES_SQL
+
+if TYPE_CHECKING:
+    from ..spool import DiskSpool, SpoolSegment
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -93,6 +101,13 @@ STOP_DRAIN_TIMEOUT = 10  # seconds stop() spends writing what's left
 _QUEUE_WARN_HIGH = 0.8
 _QUEUE_WARN_LOW = 0.5
 
+# Default queue fill level (fraction of max_queue_size) at which a writer that
+# can't write moves items to the disk spool.
+DEFAULT_SPOOL_THRESHOLD = 0.5
+# Replayed rows older than this are outside the 5-minute aggregate's refresh
+# window, so the aggregates are refreshed explicitly after the segment.
+REPLAY_REFRESH_AGE = timedelta(days=1)
+
 
 @dataclass(frozen=True, slots=True)
 class StateChange:
@@ -102,7 +117,8 @@ class StateChange:
     entity_id: str
     state: str | None
     state_numeric: float | None
-    attributes: dict[str, Any] | None
+    # A str is JSON text already serialized (an item replayed from the spool).
+    attributes: dict[str, Any] | str | None
     context_id: str | None
     # True if old_state is None or the state string changed; None = unknown.
     is_state_change: bool | None = None
@@ -125,6 +141,10 @@ class ExporterStats:
     total_retries: int = 0  # retries scheduled after a transient error
     last_flush_at: datetime | None = None
     queue_high_watermark: int = 0
+    total_spooled: int = 0  # items moved to the disk spool
+    total_replayed: int = 0  # spooled items written back (inserted or duplicate)
+    spool_pending: int = 0  # gauge: items on disk
+    spool_bytes: int = 0  # gauge: size of the spool on disk
 
 
 def parse_state_numeric(state: str | None) -> float | None:
@@ -180,6 +200,18 @@ class _DeadlineReached(Exception):
     """Raised inside the writer when a drain() deadline passes."""
 
 
+@dataclass(eq=False)
+class _Replay:
+    """The spool segment being replayed."""
+
+    segment: SpoolSegment
+    items: list[QueueItem]
+    offset: int = 0
+    min_time: datetime | None = None
+    # Rows per replay batch; halved when a batch times out (like live batches).
+    limit: int | None = None
+
+
 class TimescaleExporter:
     """Buffered async writer that batches state changes into TimescaleDB."""
 
@@ -192,11 +224,16 @@ class TimescaleExporter:
         excluded_domains: list[str] | None = None,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         on_undefined_table: Callable[[], None] | None = None,
+        spool: DiskSpool | None = None,
+        spool_threshold: int | None = None,
     ) -> None:
         """Initialize the exporter.
 
         ``on_undefined_table`` is called when a write fails because a table is
-        missing (WP3's supervisor uses it to re-run migrations).
+        missing (WP3's supervisor uses it to re-run migrations). ``spool`` is
+        the disk spool (loaded already); while the writer can't write and the
+        queue holds ``spool_threshold`` items (default: half of
+        ``max_queue_size``), the oldest items move there.
         """
         self._pool: asyncpg.Pool | None = None
         self._batch_size = max(1, int(batch_size))
@@ -205,6 +242,17 @@ class TimescaleExporter:
         self._excluded_domains = set(excluded_domains or [])
         self._max_queue_size = max_queue_size
         self._on_undefined_table = on_undefined_table
+        self._spool = spool
+        self._spool_threshold = max(
+            1,
+            spool_threshold
+            if spool_threshold is not None
+            else int(max_queue_size * DEFAULT_SPOOL_THRESHOLD),
+        )
+        self._spool_dropped_seen = spool.dropped_records if spool is not None else 0
+        self._replay: _Replay | None = None
+        self._refresh_from: datetime | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
 
         self._queue: deque[QueueItem] = deque()
         # The batch being written. It is still at the head of the queue and is
@@ -231,6 +279,7 @@ class TimescaleExporter:
         self._metadata_written_at: dict[str, float] = {}
 
         self.stats = ExporterStats()
+        self._sync_spool_stats()
 
         if pool is not None:
             self.set_pool(pool)
@@ -287,22 +336,31 @@ class TimescaleExporter:
     def enqueue(self, item: QueueItem) -> bool:
         """Add an item to the write queue.
 
-        Returns True if enqueued, False if the queue is full (item dropped).
+        When the queue is full, the oldest item not being written is dropped to
+        make room. Returns False only if nothing could be dropped (every queued
+        item is being written), in which case ``item`` itself is dropped.
         """
         size = len(self._queue)
         if size >= self._max_queue_size:
             self.stats.total_dropped += 1
+            # The batch being written is at the head; drop the oldest item after it.
+            index = len(self._pending)
+            if index >= size:
+                _LOGGER.debug("Write queue full; dropped state change for %s", item.entity_id)
+                return False
+            dropped = self._queue[index]
+            del self._queue[index]
+            size -= 1
             if not self._drop_warned:
                 self._drop_warned = True
                 _LOGGER.warning(
-                    "Write queue full (%d); dropping new state changes until it drains "
+                    "Write queue full (%d); dropping the oldest state changes until it drains "
                     "(first dropped: %s)",
                     self._max_queue_size,
-                    item.entity_id,
+                    dropped.entity_id,
                 )
             else:
-                _LOGGER.debug("Write queue full; dropped state change for %s", item.entity_id)
-            return False
+                _LOGGER.debug("Write queue full; dropped state change for %s", dropped.entity_id)
 
         self._queue.append(item)
         size += 1
@@ -349,6 +407,11 @@ class TimescaleExporter:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._flush_task
             self._flush_task = None
+        if self._refresh_task:
+            self._refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._refresh_task
+            self._refresh_task = None
 
         leftover = await self.drain(drain_timeout)
         if leftover:
@@ -392,19 +455,28 @@ class TimescaleExporter:
                 await self._write_all(None)
 
     async def _flush_loop(self) -> None:
-        """Wake every flush_interval (or when a batch is full) and write."""
+        """Wake every flush_interval (or when a batch is full) and write.
+
+        Each iteration writes the live queue first, then replays at most one
+        batch from the spool; while the spool has items it doesn't sleep.
+        """
         while self._running:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), self._flush_interval)
+            if not self._replay_wanted():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), self._flush_interval)
             self._wake.clear()
-            if not self._can_write or not self._queue:
-                continue
             try:
                 async with self._write_lock:
-                    await self._write_all(None)
+                    if not self._can_write:
+                        await self._maybe_spool()
+                        continue
+                    if self._queue:
+                        await self._write_all(None)
+                    if self._replay_wanted():
+                        await self._replay_batch()
             except asyncio.CancelledError:
                 raise
-            except Exception:  # pragma: no cover - _write_all handles its errors
+            except Exception:  # pragma: no cover - the write paths handle their errors
                 _LOGGER.exception("Unexpected error in TimescaleDB flush loop")
                 await asyncio.sleep(1)
 
@@ -606,7 +678,18 @@ class TimescaleExporter:
             if remaining <= delay:
                 raise _DeadlineReached
         self.stats.total_retries += 1
-        await asyncio.sleep(delay)
+        await self._retry_sleep(delay)
+
+    async def _retry_sleep(self, delay: float) -> None:
+        """Sleep before a retry, spooling whenever the queue grows meanwhile."""
+        end = time.monotonic() + delay
+        await asyncio.sleep(0)  # always yield, even with no delay
+        await self._maybe_spool()
+        while (remaining := end - time.monotonic()) > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), remaining)
+            self._wake.clear()
+            await self._maybe_spool()
 
     def _on_write_success(self) -> None:
         if self._failing_since is not None:
@@ -628,6 +711,201 @@ class TimescaleExporter:
         level = logging.DEBUG if old == WriterState.STARTING else logging.WARNING
         _LOGGER.log(level, "TimescaleDB writer state: %s -> %s", old, new_state)
 
+    # ── Disk spool ──────────────────────────────────────────────────────────
+
+    def set_spool_max_bytes(self, max_bytes: int) -> None:
+        """Change the spool cap at runtime (0 stops spooling; replay continues)."""
+        if self._spool is not None and not self._spool.load_failed:
+            self._spool.max_bytes = max(0, int(max_bytes))
+
+    async def spool_leftovers(self, items: list[QueueItem]) -> int:
+        """Persist items the writer couldn't write (e.g. drain() leftovers).
+
+        Returns how many were persisted; the rest are counted as dropped.
+        """
+        if not items:
+            return 0
+        persisted = 0
+        if self._spool is not None and self._spool.enabled:
+            try:
+                persisted = await self._spool.append(items)
+            except Exception:
+                _LOGGER.exception("Can't write leftover state changes to the disk spool")
+        self._sync_spool_stats()
+        self.stats.total_spooled += persisted
+        lost = len(items) - persisted
+        if lost:
+            self.stats.total_dropped += lost
+            _LOGGER.warning(
+                "Lost %d unwritten state change(s): the disk spool is disabled or failed", lost
+            )
+        elif persisted:
+            _LOGGER.info("Saved %d unwritten state change(s) to the disk spool", persisted)
+        return persisted
+
+    def _sync_spool_stats(self) -> None:
+        spool = self._spool
+        if spool is None:
+            return
+        dropped = spool.dropped_records
+        if dropped > self._spool_dropped_seen:
+            self.stats.total_dropped += dropped - self._spool_dropped_seen
+            self._spool_dropped_seen = dropped
+        self.stats.spool_pending = spool.pending_records
+        self.stats.spool_bytes = spool.size_bytes
+
+    def _spool_wanted(self) -> bool:
+        return (
+            self._spool is not None
+            and self._spool.enabled
+            and self.state in (WriterState.STARTING, WriterState.DISCONNECTED)
+            and len(self._queue) >= self._spool_threshold
+        )
+
+    async def _maybe_spool(self) -> None:
+        """Move old queue items to the spool while the writer can't write.
+
+        Keeps the batch being written (at the head) and the newest
+        ``batch_size`` items in memory. Caller holds the write lock.
+        """
+        if not self._spool_wanted():
+            return
+        assert self._spool is not None
+        start = len(self._pending)
+        end = len(self._queue) - self._batch_size
+        if end <= start:
+            return
+        items = list(islice(self._queue, start, end))
+        persisted = await self._spool.append(items)
+        self._sync_spool_stats()
+        if persisted <= 0:
+            return
+        # Remove by identity: enqueue() may have changed the queue meanwhile.
+        moved = {id(item) for item in items[:persisted]}
+        self._queue = deque(item for item in self._queue if id(item) not in moved)
+        self._after_dequeue()
+        self.stats.total_spooled += persisted
+        _LOGGER.info(
+            "TimescaleDB unreachable; moved %d queued state change(s) to the disk spool "
+            "(%d on disk)",
+            persisted,
+            self.stats.spool_pending,
+        )
+
+    def _replay_wanted(self) -> bool:
+        # Not only when CONNECTED: a failed replay batch moves the writer to
+        # RETRYING, and with no live items to write only replay retries it
+        # (with backoff, in _handle_transient).
+        return (
+            self._running
+            and self._can_write
+            and (
+                self._replay is not None
+                or (self._spool is not None and self._spool.pending_records > 0)
+            )
+        )
+
+    async def _replay_batch(self) -> None:
+        """Replay one batch from the oldest spool segment. Caller holds the write lock."""
+        spool = self._spool
+        if spool is None:
+            return
+        replay = self._replay
+        if replay is not None and not spool.contains(replay.segment):
+            # The size cap deleted it (its records were counted as dropped).
+            self._replay = replay = None
+        if replay is None:
+            segment = await spool.oldest_segment()
+            if segment is None:
+                return
+            items = await spool.read_segment(segment)
+            self._sync_spool_stats()
+            self._replay = replay = _Replay(segment, items)
+            _LOGGER.debug("Replaying %d spooled item(s) from %s", len(items), segment.name)
+
+        limit = replay.limit or self._batch_size
+        batch = replay.items[replay.offset : replay.offset + limit]
+        if batch:
+            rows = [r for r in batch if id(r) not in self._dead_lettered_ids]
+            try:
+                if rows:
+                    await self._write_isolating(rows)
+            except Exception as err:
+                if isinstance(err, _NoPoolError) or not self._can_write:
+                    return
+                if isinstance(err, _TIMEOUT_ERRORS) and len(batch) > 1:
+                    replay.limit = len(batch) // 2  # too slow: retry a smaller batch
+                    _LOGGER.debug("Replay timed out; retrying with %d rows", replay.limit)
+                await self._handle_transient(err, None)
+                return
+            batch_ids = {id(r) for r in batch}
+            self._dead_lettered_ids -= batch_ids
+            replay.offset += len(batch)
+            batch_min = min(r.time for r in batch)
+            if replay.min_time is None or batch_min < replay.min_time:
+                replay.min_time = batch_min
+            self.stats.total_replayed += len(batch)
+            self.stats.last_flush_at = datetime.now(UTC)
+            self._on_write_success()
+            # No metadata update: replayed rows are older than the live rows
+            # written first, and would overwrite current metadata with stale
+            # values. The next live state change of each entity writes it.
+
+        if replay.offset >= len(replay.items):
+            await spool.delete_segment(replay.segment)
+            self._replay = None
+            self._sync_spool_stats()
+            _LOGGER.debug("Replayed spool segment %s", replay.segment.name)
+            if (
+                replay.min_time is not None
+                and replay.min_time < datetime.now(UTC) - REPLAY_REFRESH_AGE
+            ):
+                self._schedule_refresh(replay.min_time)
+            if spool.pending_records == 0:
+                _LOGGER.info(
+                    "TimescaleDB spool replayed (%d item(s) in total)", self.stats.total_replayed
+                )
+
+    def _schedule_refresh(self, start: datetime) -> None:
+        """Refresh the aggregates from ``start`` to now, off the write path."""
+        self._merge_refresh(start)
+        if self._refresh_task is None or self._refresh_task.done():
+            self._refresh_task = asyncio.create_task(self._refresh_loop())
+
+    async def _refresh_loop(self) -> None:
+        """Refresh pending windows, retrying with backoff until each succeeds."""
+        attempt = 0
+        while self._refresh_from is not None:
+            start, self._refresh_from = self._refresh_from, None
+            pool = self._pool
+            try:
+                if pool is None:
+                    raise _NoPoolError
+                async with pool.acquire() as conn:
+                    await refresh_aggregates(conn, start, datetime.now(UTC))
+            except asyncio.CancelledError:
+                self._merge_refresh(start)  # kept for a later _schedule_refresh
+                raise
+            except Exception as err:
+                self._merge_refresh(start)
+                attempt += 1
+                if attempt == 1:
+                    _LOGGER.warning(
+                        "Couldn't refresh the continuous aggregates after replaying the spool "
+                        "(from %s): %r; retrying",
+                        start.isoformat(),
+                        err,
+                    )
+                await asyncio.sleep(backoff_delay(attempt))
+                continue
+            if attempt:
+                _LOGGER.info("Refreshed the continuous aggregates after %d retries", attempt)
+            attempt = 0
+
+    def _merge_refresh(self, start: datetime) -> None:
+        if self._refresh_from is None or start < self._refresh_from:
+            self._refresh_from = start
+
     # ── Metadata ────────────────────────────────────────────────────────────
 
     async def _update_entity_metadata(self, rows: list[StateChange]) -> None:
@@ -648,7 +926,7 @@ class TimescaleExporter:
         now = time.monotonic()
         updates: dict[str, tuple[Any, ...]] = {}
         for entity_id, row in latest.items():
-            attrs = row.attributes or {}
+            attrs = _attributes_dict(row.attributes)
             values = (
                 _attr_text(attrs.get("friendly_name")),
                 _attr_text(attrs.get("unit_of_measurement")),
@@ -689,6 +967,17 @@ class TimescaleExporter:
         for entity_id, values in updates.items():
             self._metadata_cache[entity_id] = values
             self._metadata_written_at[entity_id] = now
+
+
+def _attributes_dict(attributes: dict[str, Any] | str | None) -> dict[str, Any]:
+    """Return attributes as a dict (parsing JSON text from the spool)."""
+    if isinstance(attributes, str):
+        try:
+            parsed = json.loads(attributes)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return attributes or {}
 
 
 def _attr_text(value: Any) -> str | None:

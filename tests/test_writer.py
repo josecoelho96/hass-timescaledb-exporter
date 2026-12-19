@@ -258,13 +258,36 @@ class TestQueue:
         assert exporter.queue_size == 3
         assert exporter.stats.queue_high_watermark == 3
 
-    def test_full_queue_drops(self) -> None:
+    def test_full_queue_drops_the_oldest(self) -> None:
         exporter = TimescaleExporter(pool=None, max_queue_size=2)
         assert exporter.enqueue(make_sc(seq=0))
         assert exporter.enqueue(make_sc(seq=1))
-        assert exporter.enqueue(make_sc(seq=2)) is False
+        assert exporter.enqueue(make_sc(seq=2))
         assert exporter.stats.total_dropped == 1
-        assert exporter.queue_size == 2
+        assert [i.time for i in exporter._queue] == [
+            BASE_TIME + timedelta(seconds=1),
+            BASE_TIME + timedelta(seconds=2),
+        ]
+
+    def test_full_queue_keeps_the_batch_being_written(self) -> None:
+        exporter = TimescaleExporter(pool=None, max_queue_size=3)
+        items = [make_sc(seq=i) for i in range(3)]
+        for item in items:
+            exporter.enqueue(item)
+        exporter._pending = items[:1]  # the head is being written
+        assert exporter.enqueue(make_sc(seq=3))
+        assert exporter._queue[0] is items[0]
+        assert items[1] not in exporter._queue
+
+    def test_full_queue_of_pending_rows_drops_the_new_item(self) -> None:
+        exporter = TimescaleExporter(pool=None, max_queue_size=2)
+        items = [make_sc(seq=i) for i in range(2)]
+        for item in items:
+            exporter.enqueue(item)
+        exporter._pending = list(items)
+        assert exporter.enqueue(make_sc(seq=2)) is False
+        assert list(exporter._queue) == items
+        assert exporter.stats.total_dropped == 1
 
     def test_warnings_are_not_repeated(self, caplog: pytest.LogCaptureFixture) -> None:
         exporter = TimescaleExporter(pool=None, max_queue_size=10)
