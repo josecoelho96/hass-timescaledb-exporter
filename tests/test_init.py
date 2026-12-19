@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -480,6 +481,49 @@ async def test_unload_with_db_down_spools_queue_and_next_setup_replays_it(
 
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_final_write_with_db_down_spools_the_queue(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Home Assistant doesn't unload entries when it stops: FINAL_WRITE spools."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    for i in range(5):
+        hass.states.async_set(f"sensor.final_{i}", str(i))
+    await hass.async_block_till_done()
+
+    with patch(f"{WRITER}.STOP_DRAIN_TIMEOUT", 0):
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+        await hass.async_block_till_done()
+    assert runtime.spool.pending_records >= 5
+    assert runtime.exporter.stats.total_spooled == runtime.spool.pending_records
+
+    # A later unload doesn't run the shutdown sequence again.
+    with patch.object(runtime.exporter, "stop", AsyncMock(return_value=[])) as stop:
+        assert await hass.config_entries.async_unload(config_entry.entry_id)
+        await hass.async_block_till_done()
+    stop.assert_not_awaited()
+    assert config_entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_unload_removes_the_final_write_listener(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """After an unload, FINAL_WRITE does nothing (and nothing is stopped twice)."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    listeners = hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_FINAL_WRITE, 0)
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_FINAL_WRITE, 0) == listeners - 1
+
+    with patch.object(runtime.exporter, "stop", AsyncMock(return_value=[])) as stop:
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+        await hass.async_block_till_done()
+    stop.assert_not_awaited()
 
 
 async def test_options_update_changes_the_spool_cap(

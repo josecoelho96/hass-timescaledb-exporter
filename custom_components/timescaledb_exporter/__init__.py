@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import asyncpg
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE, Platform
+from homeassistant.core import Event, HomeAssistant, callback
 
 from .const import (
     CONF_BATCH_SIZE,
@@ -89,19 +90,48 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         exporter=exporter, supervisor=supervisor, spool=spool
     )
 
-    # 2. Cleanup, in order: stop the supervisor, drain the writer, close the pool.
+    # 2. Cleanup, in order: stop the supervisor, drain the writer (what it
+    #    can't write in time goes to the spool), close the pool. It runs once:
+    #    at EVENT_HOMEASSISTANT_FINAL_WRITE, since Home Assistant doesn't
+    #    unload config entries when it stops, or on unload, whichever is first.
     #    on_unload callbacks run last-registered first, so registering this
     #    before the listener removes the listener before the writer drains.
-    #    What the writer can't write in time goes to the spool (WP6 moves this
-    #    to EVENT_HOMEASSISTANT_FINAL_WRITE).
-    async def _async_shutdown() -> None:
+    shutdown_task: asyncio.Task[None] | None = None
+
+    async def _async_stop_writing() -> None:
         await supervisor.stop()
         leftover = await exporter.stop()
         if leftover:
             await exporter.spool_leftovers(leftover)
         await supervisor.close()
 
+    async def _async_shutdown() -> None:
+        nonlocal shutdown_task
+        if shutdown_task is None:
+            shutdown_task = hass.async_create_task(
+                _async_stop_writing(), "timescaledb_exporter shutdown", eager_start=True
+            )
+        await shutdown_task
+
     entry.async_on_unload(_async_shutdown)
+
+    final_write_fired = False
+
+    async def _async_final_write(_event: Event) -> None:
+        nonlocal final_write_fired
+        final_write_fired = True
+        await _async_shutdown()
+
+    remove_final_write = hass.bus.async_listen_once(
+        EVENT_HOMEASSISTANT_FINAL_WRITE, _async_final_write
+    )
+
+    @callback
+    def _remove_final_write_listener() -> None:
+        if not final_write_fired:  # a fired listen_once listener is already gone
+            remove_final_write()
+
+    entry.async_on_unload(_remove_final_write_listener)
 
     # 3. Capture state changes immediately.
     entry.async_on_unload(async_setup_listener(hass, exporter))
