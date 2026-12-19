@@ -114,6 +114,22 @@ async def test_run_gives_up_after_five_failures(hass: HomeAssistant) -> None:
     entry.async_create_background_task.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), asyncpg.QueryCanceledError("canceling statement due to statement timeout")],
+    ids=["client_timeout", "statement_timeout"],
+)
+async def test_timeouts_count_as_failures(hass: HomeAssistant, error: Exception) -> None:
+    """A statement that runs too long would again: it counts, unlike a lost connection."""
+    assert not backfill_module.is_connection_error(error)
+    backfill = make_backfill(hass)
+    with patch.object(backfill, "run_once", AsyncMock(side_effect=error)) as once:
+        await backfill.run(MagicMock())
+    assert once.await_count == backfill_module.MAX_FAILURES
+    assert backfill.gave_up
+    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_BACKFILL_FAILED) is not None
+
+
 async def test_run_recovers_and_clears_the_failure_issue(hass: HomeAssistant) -> None:
     ir.async_create_issue(
         hass,

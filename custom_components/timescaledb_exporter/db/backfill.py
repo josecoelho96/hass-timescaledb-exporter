@@ -62,6 +62,7 @@ from .sql import (
     DROP_LEGACY_CAGG_SQL,
     DROP_LEGACY_TABLE_SQL,
     LEGACY_BOUNDS_SQL,
+    LEGACY_CAGG_BUCKET_WIDTHS,
     LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL,
     LEGACY_CAGGS,
     LEGACY_TABLE_EXISTS_SQL,
@@ -96,6 +97,19 @@ CONNECTION_ERRORS: tuple[type[BaseException], ...] = (
     asyncpg.CannotConnectNowError,
     asyncpg.OperatorInterventionError,
 )
+# ...except these, which subclass them but mean a statement ran too long (a
+# client-side timeout is TimeoutError, an OSError; a server statement_timeout is
+# QueryCanceledError, an OperatorInterventionError). Retrying the same window
+# would time out again, so they count as failures.
+TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    asyncpg.QueryCanceledError,
+)
+
+
+def is_connection_error(err: BaseException) -> bool:
+    """Return True if ``err`` means the database went away (not a timeout)."""
+    return isinstance(err, CONNECTION_ERRORS) and not isinstance(err, TIMEOUT_ERRORS)
 
 
 def rows_from_status(status: str) -> int:
@@ -180,12 +194,16 @@ async def drop_legacy_data(conn: asyncpg.Connection, include_aggregates: bool) -
         return False
 
     # copy_done_from is where the copy stopped: the effective lower bound in
-    # force when it finished. Nothing older is in the v2 table.
+    # force when it finished. Nothing older is in the v2 table. Only buckets
+    # wholly before it are lost: the bucket containing it is rebuilt from the
+    # copied rows (rows it had from before a retention cut are dropped, as the
+    # retention asks).
     copied_from = progress.copy_done_from or progress.lower_bound
     if not include_aggregates and copied_from is not None:
         for cagg in caggs:
             sql = LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL.format(cagg=cagg)
-            if await conn.fetchval(sql, copied_from, timeout=DROP_TIMEOUT):
+            width = LEGACY_CAGG_BUCKET_WIDTHS[cagg]
+            if await conn.fetchval(sql, copied_from, width, timeout=DROP_TIMEOUT):
                 raise LegacyDropRefused(
                     "legacy_aggregates_have_history",
                     {"aggregate": cagg, "since": copied_from.date().isoformat()},
@@ -287,14 +305,16 @@ class LegacyBackfill:
                 await self.run_once(pool)
             except asyncio.CancelledError:
                 raise
-            except CONNECTION_ERRORS as err:
-                # The database went away: wait for the writer to reconnect
-                # instead of counting it as a failure.
-                _LOGGER.warning("Legacy backfill interrupted (%r); resuming once reconnected", err)
-                await asyncio.sleep(min(self._retry_delay, 60))
-                await self._wait_for_live()
-                continue
             except Exception as err:
+                if is_connection_error(err):
+                    # The database went away: wait for the writer to reconnect
+                    # instead of counting it as a failure.
+                    _LOGGER.warning(
+                        "Legacy backfill interrupted (%r); resuming once reconnected", err
+                    )
+                    await asyncio.sleep(min(self._retry_delay, 60))
+                    await self._wait_for_live()
+                    continue
                 self._failures += 1
                 _LOGGER.exception(
                     "Legacy backfill failed (attempt %d of %d)", self._failures, MAX_FAILURES

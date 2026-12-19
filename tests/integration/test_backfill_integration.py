@@ -325,10 +325,17 @@ async def test_drop_refused_until_backfill_done(
         assert await legacy_objects(conn) == {"ha_states_legacy", *LEGACY_CAGGS}
 
 
+@pytest.mark.parametrize(
+    "offset",
+    [timedelta(0), timedelta(minutes=3, seconds=7)],
+    ids=["starts_at_midnight", "starts_off_bucket_boundary"],
+)
 async def test_drop_after_full_backfill(
-    db_pool: asyncpg.Pool, tmp_path: Path, base: datetime, issues: Any
+    db_pool: asyncpg.Pool, tmp_path: Path, base: datetime, issues: Any, offset: timedelta
 ) -> None:
-    distinct = await seed_legacy(db_pool, tmp_path, base)
+    # Legacy data starting mid-bucket: the bucket holding the first row starts
+    # before it, but it holds nothing that wasn't copied.
+    distinct = await seed_legacy(db_pool, tmp_path, base + offset)
     await make_backfill().run(db_pool)
     async with db_pool.acquire() as conn:
         # Everything was copied: no aggregated history is lost

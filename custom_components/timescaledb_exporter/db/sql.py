@@ -6,6 +6,8 @@ All runtime SQL lives here, not inline in Python logic. Schema changes belong in
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 # One round-trip per batch: atomic and idempotent. Attributes arrive as JSON
 # text (so the jsonb codec never sees arrays) and are hashed on the canonical
 # ``jsonb::text``, which matches what spool replay and the legacy backfill
@@ -195,8 +197,22 @@ LEGACY_CAGGS = (
 
 REGCLASS_EXISTS_SQL = "SELECT to_regclass($1) IS NOT NULL"
 
-# Format with a name from LEGACY_CAGGS (identifiers can't be parameters).
-LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL = "SELECT EXISTS (SELECT 1 FROM {cagg} WHERE bucket < $1)"
+# Bucket width of each legacy continuous aggregate (V005).
+LEGACY_CAGG_BUCKET_WIDTHS = {
+    "ha_state_changes_daily_legacy": timedelta(days=1),
+    "ha_state_changes_hourly_legacy": timedelta(hours=1),
+    "ha_states_daily_legacy": timedelta(days=1),
+    "ha_states_hourly_legacy": timedelta(hours=1),
+    "ha_states_5min_legacy": timedelta(minutes=5),
+}
+
+# Does the aggregate hold buckets that end before the bucket containing $1 (the
+# oldest copied time) starts? Those cover only time that wasn't copied. The
+# bucket containing $1 is rebuilt from the copied rows. Format with a name from
+# LEGACY_CAGGS (identifiers can't be parameters); $2 is its bucket width.
+LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM {cagg} WHERE bucket < time_bucket($2::interval, $1::timestamptz))"
+)
 DROP_LEGACY_CAGG_SQL = "DROP MATERIALIZED VIEW IF EXISTS {cagg} CASCADE"
 # CASCADE also drops the legacy continuous aggregates that are still there.
 DROP_LEGACY_TABLE_SQL = "DROP TABLE IF EXISTS ha_states_legacy CASCADE"
