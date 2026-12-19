@@ -6,9 +6,11 @@ connects, migrates and hands the pool to the writer whenever the database
 becomes reachable.
 
     CONNECTING ──pool created──▶ MIGRATING ──schema up to date──▶ READY
-        │ auth rejected                ▲                            │
-        ▼                              └──── request_remigrate() ◀──┘
-    AUTH_FAILED (reauth flow started; the entry reloads after reauth)
+        ▲ │ auth rejected              ▲                            │
+        │ ▼                            └──── request_remigrate() ◀──┘
+    AUTH_FAILED: reauth flow started, but connecting (or migrating) keeps
+    being retried with backoff, so the supervisor recovers by itself if the
+    credentials start working again (e.g. a role created after HA started).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 
 from ..const import (
@@ -34,6 +37,7 @@ from ..const import (
     DEFAULT_RETENTION_DAILY_DAYS,
     DEFAULT_RETENTION_HOURLY_DAYS,
     DEFAULT_RETENTION_RAW_DAYS,
+    DOMAIN,
     SupervisorState,
 )
 from .migrations.manager import MigrationManager
@@ -49,7 +53,9 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-# Credentials rejected by the server: retrying can't help, so start reauth.
+# Credentials rejected by the server: start reauth (and keep retrying, in case
+# the cause goes away by itself). A pg_hba.conf rejection is also SQLSTATE 28000,
+# but new credentials can't fix it: see _is_auth_error().
 AUTH_ERRORS: tuple[type[BaseException], ...] = (
     asyncpg.InvalidPasswordError,
     asyncpg.InvalidAuthorizationSpecificationError,
@@ -114,8 +120,24 @@ async def apply_policies(pool: asyncpg.Pool, options: Mapping[str, Any]) -> None
     )
 
 
-class _AuthFailed(Exception):
-    """Internal: the server rejected the credentials."""
+def _policy_args(options: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Return the option values apply_policies() uses, for change detection."""
+    return (
+        options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS),
+        options.get(CONF_RETENTION_HOURLY_DAYS, DEFAULT_RETENTION_HOURLY_DAYS),
+        options.get(CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS),
+        options.get(CONF_COMPRESSION_AFTER_DAYS, DEFAULT_COMPRESSION_AFTER_DAYS),
+    )
+
+
+def _is_auth_error(err: BaseException) -> bool:
+    """Return True if ``err`` means the credentials were rejected.
+
+    "no pg_hba.conf entry" (SSL required, host not allowed) shares SQLSTATE
+    28000 with "role does not exist", but it's a server or network setting that
+    reauth can't fix, so it's retried like any other connection error.
+    """
+    return isinstance(err, AUTH_ERRORS) and "pg_hba.conf" not in str(err)
 
 
 class ConnectionSupervisor:
@@ -137,6 +159,9 @@ class ConnectionSupervisor:
         self._ready = asyncio.Event()
         self._ready_callbacks: list[ReadyCallback] = []
         self._task: asyncio.Task[None] | None = None
+        self._policy_lock = asyncio.Lock()
+        # Policy option values last applied (None: not applied yet).
+        self._applied_policy_args: tuple[Any, ...] | None = None
 
     # ── Public API ──────────────────────────────────────────────────────────
 
@@ -207,46 +232,44 @@ class ConnectionSupervisor:
         pool = self.pool
         if self.state != SupervisorState.READY or pool is None:
             return False
-        await apply_policies(pool, self._entry.options)
+        await self._apply_policies(pool)
         return True
+
+    async def _apply_policies(self, pool: asyncpg.Pool) -> None:
+        """Apply the current options' policies, one caller at a time."""
+        async with self._policy_lock:
+            args = _policy_args(self._entry.options)
+            await apply_policies(pool, self._entry.options)
+            self._applied_policy_args = args
 
     # ── Main loop ───────────────────────────────────────────────────────────
 
     async def run(self) -> None:
         """Connect, migrate, hand the pool to the writer; re-migrate on request."""
-        try:
-            pool = await self._connect()
-            self.pool = pool
-            while True:
-                self._exporter.set_pool(None)  # never write while the schema is unknown
-                await self._migrate(pool)
-                await self._become_ready(pool)
-                await self._remigrate.wait()
-                self._remigrate.clear()
-                self._ready.clear()
-        except _AuthFailed:
-            self._exporter.set_pool(None)
+        pool = await self._connect()
+        self.pool = pool
+        while True:
+            self._exporter.set_pool(None)  # never write while the schema is unknown
             self._ready.clear()
-            self._set_state(SupervisorState.AUTH_FAILED)
-            _LOGGER.error(
-                "TimescaleDB rejected the credentials for %s; reconfigure them to resume "
-                "writing. State changes are queued until then",
-                self._entry.title,
-            )
-            self._entry.async_start_reauth(self._hass)
+            await self._migrate(pool)
+            await self._become_ready(pool)
+            await self._remigrate.wait()
+            self._remigrate.clear()
 
     async def _connect(self) -> asyncpg.Pool:
-        """Create the pool, retrying transient errors forever."""
-        self._set_state(SupervisorState.CONNECTING)
+        """Create the pool, retrying forever (auth errors included)."""
+        if self.state != SupervisorState.AUTH_FAILED:
+            self._set_state(SupervisorState.CONNECTING)
         attempt = 0
         while True:
             try:
                 pool = await create_pool(self._entry.data)
-            except AUTH_ERRORS as err:
-                raise _AuthFailed from err
             except Exception as err:
                 attempt += 1
-                self._log_retry("Can't connect to TimescaleDB", err, attempt)
+                if _is_auth_error(err):
+                    self._on_auth_error(err)
+                else:
+                    self._log_retry("Can't connect to TimescaleDB", err, attempt)
                 await asyncio.sleep(backoff_delay(attempt))
                 continue
             if attempt:
@@ -255,35 +278,57 @@ class ConnectionSupervisor:
 
     async def _migrate(self, pool: asyncpg.Pool) -> None:
         """Run migrations until they succeed, then apply the policies."""
-        self._set_state(SupervisorState.MIGRATING)
+        if self.state != SupervisorState.AUTH_FAILED:
+            self._set_state(SupervisorState.MIGRATING)
         attempt = 0
         while True:
             try:
                 applied = await MigrationManager(pool).migrate()
-            except AUTH_ERRORS as err:
-                raise _AuthFailed from err
             except Exception as err:
                 attempt += 1
                 delay = backoff_delay(attempt)
-                _LOGGER.error(
-                    "TimescaleDB migration failed (attempt %d, %r); retrying in %.0f s",
-                    attempt,
-                    err,
-                    delay,
-                    exc_info=attempt == 1 and not isinstance(err, EXPECTED_CONNECT_ERRORS),
-                )
+                if _is_auth_error(err):
+                    self._on_auth_error(err)
+                else:
+                    _LOGGER.error(
+                        "TimescaleDB migration failed (attempt %d, %r); retrying in %.0f s",
+                        attempt,
+                        err,
+                        delay,
+                        exc_info=attempt == 1 and not isinstance(err, EXPECTED_CONNECT_ERRORS),
+                    )
                 await asyncio.sleep(delay)
                 continue
             if applied:
                 _LOGGER.info("Applied %d database migration(s)", applied)
             break
+        self._set_state(SupervisorState.MIGRATING)
 
-        try:
-            await apply_policies(pool, self._entry.options)
-        except AUTH_ERRORS as err:
-            raise _AuthFailed from err
-        except Exception:
-            _LOGGER.warning("Failed to apply policies, using migration defaults", exc_info=True)
+        # Options saved while this runs are skipped by the options listener
+        # (not READY yet), so apply again until what's applied is current.
+        # There's no await between the last check and READY.
+        for _ in range(3):
+            try:
+                await self._apply_policies(pool)
+            except Exception:
+                _LOGGER.warning("Failed to apply policies, using migration defaults", exc_info=True)
+                break
+            if self._applied_policy_args == _policy_args(self._entry.options):
+                break
+
+    def _on_auth_error(self, err: BaseException) -> None:
+        """Enter AUTH_FAILED and start reauth (once); the caller keeps retrying."""
+        if self.state == SupervisorState.AUTH_FAILED:
+            _LOGGER.debug("TimescaleDB still rejects the credentials: %r", err)
+            return
+        self._set_state(SupervisorState.AUTH_FAILED)
+        _LOGGER.error(
+            "TimescaleDB rejected the credentials for %s (%r); re-authenticate to resume "
+            "writing. State changes are queued until then",
+            self._entry.title,
+            err,
+        )
+        self._entry.async_start_reauth(self._hass)
 
     async def _become_ready(self, pool: asyncpg.Pool) -> None:
         self._set_state(SupervisorState.READY)
@@ -307,6 +352,22 @@ class ConnectionSupervisor:
             return
         old, self.state = self.state, new_state
         _LOGGER.debug("TimescaleDB supervisor state: %s -> %s", old, new_state)
+        if old == SupervisorState.AUTH_FAILED:
+            _LOGGER.warning("TimescaleDB accepted the credentials again")
+            self._abort_reauth_flows()
+
+    def _abort_reauth_flows(self) -> None:
+        """Close reauth flows for this entry that are no longer needed."""
+        flow_manager = self._hass.config_entries.flow
+        try:
+            flows = flow_manager.async_progress_by_handler(
+                DOMAIN,
+                match_context={"source": SOURCE_REAUTH, "entry_id": self._entry.entry_id},
+            )
+            for flow in flows:
+                flow_manager.async_abort(flow["flow_id"])
+        except Exception:
+            _LOGGER.debug("Couldn't abort the pending reauth flow", exc_info=True)
 
     @staticmethod
     def _log_retry(what: str, err: BaseException, attempt: int) -> None:

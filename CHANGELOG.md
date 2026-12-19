@@ -24,7 +24,7 @@ All notable changes to this project will be documented in this file.
 - **Connection supervisor, non-blocking setup and reauth** — WP3 of the v0.2.0 plan:
   - Setup no longer waits for, or fails because of, the database. State changes are captured from the moment the integration loads and queued in memory, while a background supervisor connects, runs migrations and applies policies. It retries forever with capped backoff, then hands the pool to the writer. Starting Home Assistant with the database down no longer ends in a `ConfigEntryNotReady` retry loop that loses every event in between (B8, the DB-down-at-boot part).
   - A failed migration is retried with backoff instead of failing setup. A write that finds a table missing (for example after the database was recreated) re-runs migrations before writing again.
-  - When the database rejects the credentials, Home Assistant starts a re-authentication flow. State changes stay queued until new credentials are entered.
+  - When the database rejects the credentials, Home Assistant starts a re-authentication flow. State changes stay queued meanwhile, and connecting keeps being retried, so the exporter also recovers by itself (and closes the flow) if the credentials start working again, for example once a missing role is created. A `pg_hba.conf` rejection is retried as a connection error instead, since new credentials can't fix it.
   - New **Reconfigure** flow to change the host, port, database, username, password or SSL setting without removing the integration. Leaving the password empty keeps the current one.
   - Diagnostics include the supervisor and writer states, and still work while the database isn't connected.
 

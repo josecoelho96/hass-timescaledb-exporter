@@ -189,18 +189,19 @@ async def test_policy_failure_does_not_block_ready(
 async def test_auth_error_starts_reauth(
     hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, error: Exception
 ) -> None:
-    """Rejected credentials stop the supervisor and start the reauth flow."""
+    """Rejected credentials start reauth once; connecting keeps being retried."""
     db.create_pool.side_effect = error
 
     await _setup(hass, config_entry)
     runtime = config_entry.runtime_data
     await _wait_for(lambda: runtime.supervisor.state is SupervisorState.AUTH_FAILED)
+    await _wait_for(lambda: db.create_pool.await_count >= 3)  # still retrying
     await hass.async_block_till_done()
 
     assert config_entry.state is ConfigEntryState.LOADED
-    assert db.create_pool.await_count == 1  # no retry loop
+    assert runtime.supervisor.state is SupervisorState.AUTH_FAILED
     flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
-    assert len(flows) == 1
+    assert len(flows) == 1  # started once, not on every attempt
     assert flows[0]["context"]["source"] == SOURCE_REAUTH
     assert flows[0]["context"]["entry_id"] == config_entry.entry_id
 
@@ -208,6 +209,49 @@ async def test_auth_error_starts_reauth(
     hass.states.async_set("sensor.temperature", "21.5")
     await hass.async_block_till_done()
     assert _queued(runtime, "sensor.temperature")
+
+
+async def test_recovers_when_credentials_work_again(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """If auth starts working (e.g. role created late), it recovers and drops reauth."""
+    db.create_pool.side_effect = asyncpg.InvalidAuthorizationSpecificationError(
+        'role "homeassistant" does not exist'
+    )
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: runtime.supervisor.state is SupervisorState.AUTH_FAILED)
+    await hass.async_block_till_done()
+    assert len(hass.config_entries.flow.async_progress_by_handler(DOMAIN)) == 1
+
+    db.create_pool.side_effect = None
+    async with asyncio.timeout(5):
+        assert await runtime.supervisor.wait_ready() is mock_pool
+    await hass.async_block_till_done()
+
+    assert runtime.exporter.state is WriterState.CONNECTED
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_pg_hba_rejection_is_retried_without_reauth(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """A pg_hba.conf rejection can't be fixed by new credentials: no reauth."""
+    db.create_pool.side_effect = asyncpg.InvalidAuthorizationSpecificationError(
+        'no pg_hba.conf entry for host "10.0.0.5", user "postgres", database '
+        '"homeassistant", no encryption'
+    )
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: db.create_pool.await_count >= 3)
+    await hass.async_block_till_done()
+
+    assert runtime.supervisor.state is SupervisorState.CONNECTING
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+    db.create_pool.side_effect = None
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
 
 
 async def test_auth_error_during_migration_starts_reauth(
@@ -220,9 +264,41 @@ async def test_auth_error_during_migration_starts_reauth(
     runtime = config_entry.runtime_data
     await _wait_for(lambda: runtime.supervisor.state is SupervisorState.AUTH_FAILED)
     assert runtime.exporter.state is WriterState.STARTING
+    await _wait_for(lambda: db.migrate.await_count >= 3)  # still retrying
     await hass.async_block_till_done()
     flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+
+    db.migrate.side_effect = None
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await hass.async_block_till_done()
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_options_saved_while_applying_policies_are_applied(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Options saved during the post-migration policy run aren't lost."""
+
+    async def retention(pool, **kwargs):
+        if db.retention.await_count == 1:
+            # The user saves new options while policies are being applied; the
+            # options listener runs while the supervisor is still MIGRATING.
+            hass.config_entries.async_update_entry(
+                config_entry, options={**config_entry.options, "retention_raw_days": 30}
+            )
+            await asyncio.sleep(0)
+
+    db.retention.side_effect = retention
+
+    await _setup(hass, config_entry)
+    async with asyncio.timeout(5):
+        await config_entry.runtime_data.supervisor.wait_ready()
+    await hass.async_block_till_done()
+
+    assert db.retention.await_count == 2
+    assert db.retention.await_args.kwargs["retention_raw_days"] == 30
 
 
 async def test_undefined_table_triggers_remigrate(
