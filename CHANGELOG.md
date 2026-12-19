@@ -21,9 +21,16 @@ All notable changes to this project will be documented in this file.
   - Writer states `starting`, `connected`, `retrying` and `disconnected` (after 60 s of failures). Failures are logged once at WARNING plus on each state change, not on every attempt.
   - `drain(timeout)` writes what it can and returns what's left instead of dropping it; `stop()` uses it.
   - The flush loop writes as soon as a full batch is queued instead of waiting for the next interval.
+- **Connection supervisor, non-blocking setup and reauth** — WP3 of the v0.2.0 plan:
+  - Setup no longer waits for, or fails because of, the database. State changes are captured from the moment the integration loads and queued in memory, while a background supervisor connects, runs migrations and applies policies. It retries forever with capped backoff, then hands the pool to the writer. Starting Home Assistant with the database down no longer ends in a `ConfigEntryNotReady` retry loop that loses every event in between (B8, the DB-down-at-boot part).
+  - A failed migration is retried with backoff instead of failing setup. A write that finds a table missing (for example after the database was recreated) re-runs migrations before writing again.
+  - When the database rejects the credentials, Home Assistant starts a re-authentication flow. State changes stay queued until new credentials are entered.
+  - New **Reconfigure** flow to change the host, port, database, username, password or SSL setting without removing the integration. Leaving the password empty keeps the current one.
+  - Diagnostics include the supervisor and writer states, and still work while the database isn't connected.
 
 ### Fixed
 
+- The config flow now reports a wrong username or password as "Invalid authentication credentials" instead of "Failed to connect".
 - A failed write no longer drops the batch after about 3 seconds (B2), and the CHANGELOG's old 1/2/4 s claim is gone with it.
 - `stop()` no longer writes at most `batch_size × 10` rows and silently loses the rest (B1, partly: what can't be written within 10 s is still lost until the disk spool lands).
 - Entity metadata is upserted in one statement per flush, only after a successful write, and only for entities whose metadata changed (or every 10 minutes). Unavailable/unknown states no longer overwrite it, and a field can now be cleared (B3).

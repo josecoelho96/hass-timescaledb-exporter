@@ -51,6 +51,15 @@ class Origin(StrEnum):
     RECORDER_IMPORT = "recorder_import"  # reserved: import from the HA recorder (WP9)
 
 
+class SupervisorState(StrEnum):
+    """State of the connection supervisor (db/connection.py)."""
+
+    CONNECTING = "connecting"  # creating the connection pool
+    MIGRATING = "migrating"  # running migrations and applying policies
+    READY = "ready"  # schema up to date, writer has the pool
+    AUTH_FAILED = "auth_failed"  # credentials rejected; waiting for reauth
+
+
 class WriterState(StrEnum):
     """Connection state of the writer (db/writer.py)."""
 

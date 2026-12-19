@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
 
@@ -69,6 +70,24 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
     }
 )
 
+# Reconfigure: like the user step, but an empty password keeps the stored one.
+STEP_RECONFIGURE_DATA_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_HOST): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+        vol.Required(CONF_PORT, default=DEFAULT_PORT): NumberSelector(
+            NumberSelectorConfig(min=1, max=65535, step=1, mode=NumberSelectorMode.BOX)
+        ),
+        vol.Required(CONF_DATABASE, default=DEFAULT_DATABASE): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.TEXT)
+        ),
+        vol.Required(CONF_USERNAME): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+        vol.Optional(CONF_PASSWORD): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+        vol.Optional(CONF_SSL, default=False): BooleanSelector(),
+    }
+)
+
 
 async def validate_connection(data: dict[str, Any]) -> None:
     """Validate the user input allows us to connect and TimescaleDB is installed."""
@@ -96,6 +115,31 @@ class TimescaleDBNotInstalled(Exception):
     """Error raised when TimescaleDB extension is not found."""
 
 
+async def _async_validate(data: dict[str, Any]) -> dict[str, str]:
+    """Validate connection details; return form errors (empty if valid)."""
+    try:
+        await validate_connection(data)
+    except (asyncpg.InvalidPasswordError, asyncpg.InvalidAuthorizationSpecificationError):
+        # Before PostgresError: these are subclasses of it.
+        return {"base": "invalid_auth"}
+    except (OSError, asyncpg.PostgresError, TimeoutError):
+        return {"base": "cannot_connect"}
+    except TimescaleDBNotInstalled:
+        return {"base": "timescaledb_not_installed"}
+    except Exception:
+        _LOGGER.exception("Unexpected exception during connection validation")
+        return {"base": "unknown"}
+    return {}
+
+
+def _unique_id(data: Mapping[str, Any]) -> str:
+    return f"{data[CONF_HOST]}:{data[CONF_PORT]}/{data[CONF_DATABASE]}"
+
+
+def _title(data: Mapping[str, Any]) -> str:
+    return f"TimescaleDB ({data[CONF_HOST]})"
+
+
 class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for TimescaleDB Exporter."""
 
@@ -108,32 +152,105 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             user_input[CONF_PORT] = int(user_input[CONF_PORT])
-            try:
-                await validate_connection(user_input)
-            except (OSError, asyncpg.PostgresError, TimeoutError):
-                errors["base"] = "cannot_connect"
-            except asyncpg.InvalidPasswordError:
-                errors["base"] = "invalid_auth"
-            except TimescaleDBNotInstalled:
-                errors["base"] = "timescaledb_not_installed"
-            except Exception:
-                _LOGGER.exception("Unexpected exception during connection validation")
-                errors["base"] = "unknown"
-            else:
-                unique_id = (
-                    f"{user_input[CONF_HOST]}:{user_input[CONF_PORT]}/{user_input[CONF_DATABASE]}"
-                )
-                await self.async_set_unique_id(unique_id)
+            errors = await _async_validate(user_input)
+            if not errors:
+                await self.async_set_unique_id(_unique_id(user_input))
                 self._abort_if_unique_id_configured()
 
                 return self.async_create_entry(
-                    title=f"TimescaleDB ({user_input[CONF_HOST]})",
+                    title=_title(user_input),
                     data=user_input,
                 )
 
         return self.async_show_form(
             step_id="user",
             data_schema=STEP_USER_DATA_SCHEMA,
+            errors=errors,
+        )
+
+    def _flow_entry(self) -> ConfigEntry:
+        """Return the entry a reauth or reconfigure flow is for.
+
+        Looked up from the flow context rather than with _get_reauth_entry()
+        and _get_reconfigure_entry(), which need Home Assistant 2024.11.
+        """
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if entry is None:  # pragma: no cover - HA always passes a valid entry_id
+            raise RuntimeError("config entry for this flow no longer exists")
+        return entry
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
+        """Start reauth after the database rejected the stored credentials."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for a new username and password."""
+        entry = self._flow_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            data = {**entry.data, **user_input}
+            errors = await _async_validate(data)
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry, data=data, reason="reauth_successful"
+                )
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_USERNAME, default=entry.data.get(CONF_USERNAME, "")
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Required(CONF_PASSWORD): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "host": str(entry.data.get(CONF_HOST, "")),
+                "database": str(entry.data.get(CONF_DATABASE, "")),
+            },
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the connection details of the existing entry.
+
+        The password field starts empty; leaving it empty keeps the stored one.
+        """
+        entry = self._flow_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            data = dict(user_input)
+            data[CONF_PORT] = int(data[CONF_PORT])
+            if not data.get(CONF_PASSWORD):
+                data[CONF_PASSWORD] = entry.data.get(CONF_PASSWORD, "")
+            errors = await _async_validate(data)
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry,
+                    unique_id=_unique_id(data),
+                    title=_title(data),
+                    data=data,
+                    reason="reconfigure_successful",
+                )
+            suggested = {k: v for k, v in user_input.items() if k != CONF_PASSWORD}
+        else:
+            suggested = {k: v for k, v in entry.data.items() if k != CONF_PASSWORD}
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_RECONFIGURE_DATA_SCHEMA, suggested
+            ),
             errors=errors,
         )
 

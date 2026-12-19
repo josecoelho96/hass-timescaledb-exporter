@@ -1,144 +1,380 @@
-"""Tests for integration setup and teardown."""
+"""Tests for integration setup, the connection supervisor and teardown (WP3)."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterator
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.config_entries import ConfigEntryState
+import asyncpg
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.timescaledb_exporter.const import DOMAIN
+from custom_components.timescaledb_exporter.const import (
+    DOMAIN,
+    SupervisorState,
+    WriterState,
+)
+from custom_components.timescaledb_exporter.db.sql import WRITE_STATES_SQL
+from custom_components.timescaledb_exporter.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+
+CONNECTION = "custom_components.timescaledb_exporter.db.connection"
+WRITER = "custom_components.timescaledb_exporter.db.writer"
+
+
+@dataclass
+class DbMocks:
+    """Patched database entry points used by the supervisor."""
+
+    create_pool: AsyncMock
+    migrate: AsyncMock
+    retention: AsyncMock
+    compression: AsyncMock
 
 
 @pytest.fixture
-def config_entry(mock_config_data: dict) -> MockConfigEntry:
+def config_entry(mock_config_data: dict, mock_options: dict) -> MockConfigEntry:
     """Create a mock config entry."""
     return MockConfigEntry(
         domain=DOMAIN,
+        title="TimescaleDB (localhost)",
         data=mock_config_data,
-        options={
-            "batch_size": 50,
-            "flush_interval": 1,
-            "excluded_entity_globs": [],
-            "excluded_domains": [],
-            "retention_raw_days": 365,
-            "retention_hourly_days": 730,
-            "retention_daily_days": 0,
-            "compression_after_days": 7,
-        },
+        options=mock_options,
     )
 
 
-async def test_setup_entry_success(
+@pytest.fixture
+def db(mock_pool: MagicMock) -> Iterator[DbMocks]:
+    """Patch pool creation, migrations and policies; no backoff delays."""
+    with (
+        patch(f"{CONNECTION}.create_pool", AsyncMock(return_value=mock_pool)) as create_pool,
+        patch(f"{CONNECTION}.MigrationManager") as manager_cls,
+        patch(f"{CONNECTION}.apply_retention_policies", AsyncMock()) as retention,
+        patch(f"{CONNECTION}.apply_compression_policy", AsyncMock()) as compression,
+        patch(f"{CONNECTION}.backoff_delay", return_value=0),
+        patch(f"{WRITER}.backoff_delay", return_value=0),
+    ):
+        migrate = AsyncMock(return_value=0)
+        manager_cls.return_value.migrate = migrate
+        yield DbMocks(create_pool, migrate, retention, compression)
+
+
+async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+def _queued(runtime, entity_id: str) -> bool:
+    return any(item.entity_id == entity_id for item in runtime.exporter._queue)
+
+
+async def _wait_for(predicate, timeout: float = 5) -> None:  # noqa: ASYNC109
+    async with asyncio.timeout(timeout):
+        while not predicate():  # noqa: ASYNC110 - polling mocks
+            await asyncio.sleep(0.01)
+
+
+async def test_setup_reaches_ready(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """Setup loads, then the supervisor connects, migrates and applies policies."""
+    await _setup(hass, config_entry)
+    assert config_entry.state is ConfigEntryState.LOADED
+
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        assert await runtime.supervisor.wait_ready() is mock_pool
+    assert runtime.supervisor.state is SupervisorState.READY
+    assert runtime.pool is mock_pool
+    assert runtime.exporter.state is WriterState.CONNECTED
+    db.migrate.assert_awaited_once()
+    db.retention.assert_awaited_once()
+    db.compression.assert_awaited_once()
+
+
+async def test_setup_succeeds_with_db_unreachable(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The DB being down doesn't fail setup, and events are queued meanwhile."""
+    db.create_pool.side_effect = OSError("Connection refused")
+
+    await _setup(hass, config_entry)
+    assert config_entry.state is ConfigEntryState.LOADED
+
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: db.create_pool.await_count >= 3)
+    assert runtime.supervisor.state is SupervisorState.CONNECTING
+    assert runtime.exporter.state is WriterState.STARTING
+    assert runtime.pool is None
+    db.migrate.assert_not_awaited()
+
+    hass.states.async_set("sensor.temperature", "21.5")
+    await hass.async_block_till_done()
+    assert _queued(runtime, "sensor.temperature")
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert config_entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_ready_once_db_comes_up_and_queue_is_written(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
+    db: DbMocks,
     mock_pool: MagicMock,
+    mock_conn: AsyncMock,
 ) -> None:
-    """Test successful setup of a config entry."""
-    config_entry.add_to_hass(hass)
+    """Events captured while the DB was down are written once it's reachable."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: db.create_pool.await_count >= 2)
 
-    with (
-        patch(
-            "custom_components.timescaledb_exporter._create_pool",
-            return_value=mock_pool,
-        ),
-        patch("custom_components.timescaledb_exporter.MigrationManager") as mock_migration_cls,
-        patch("custom_components.timescaledb_exporter.apply_retention_policies") as mock_ret,
-        patch("custom_components.timescaledb_exporter.apply_compression_policy") as mock_comp,
-    ):
-        mock_migration = AsyncMock()
-        mock_migration.migrate = AsyncMock(return_value=0)
-        mock_migration_cls.return_value = mock_migration
-        mock_ret.return_value = None
-        mock_comp.return_value = None
+    hass.states.async_set("sensor.temperature", "21.5")
+    await hass.async_block_till_done()
+    assert _queued(runtime, "sensor.temperature")
+    mock_conn.execute.reset_mock()
 
-        assert await hass.config_entries.async_setup(config_entry.entry_id)
-        await hass.async_block_till_done()
+    db.create_pool.side_effect = None
+    db.create_pool.return_value = mock_pool
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await runtime.exporter.flush()
+
+    assert runtime.exporter.queue_size == 0
+    sqls = [c.args[0] for c in mock_conn.execute.await_args_list]
+    assert WRITE_STATES_SQL in sqls
+
+
+async def test_migration_failure_is_retried(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """A failed migration is retried; the writer gets no pool until it succeeds."""
+    db.migrate.side_effect = [asyncpg.DeadlockDetectedError("deadlock"), RuntimeError("x"), 0]
+
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+
+    assert db.migrate.await_count == 3
+    db.retention.assert_awaited_once()
+    assert runtime.exporter.state is WriterState.CONNECTED
+
+
+async def test_policy_failure_does_not_block_ready(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Policies failing falls back to the migration defaults."""
+    db.retention.side_effect = RuntimeError("policy error")
+
+    await _setup(hass, config_entry)
+    async with asyncio.timeout(5):
+        await config_entry.runtime_data.supervisor.wait_ready()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        asyncpg.InvalidPasswordError("password authentication failed"),
+        asyncpg.InvalidAuthorizationSpecificationError("role does not exist"),
+    ],
+)
+async def test_auth_error_starts_reauth(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, error: Exception
+) -> None:
+    """Rejected credentials stop the supervisor and start the reauth flow."""
+    db.create_pool.side_effect = error
+
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: runtime.supervisor.state is SupervisorState.AUTH_FAILED)
+    await hass.async_block_till_done()
 
     assert config_entry.state is ConfigEntryState.LOADED
-    assert config_entry.runtime_data is not None
-    mock_ret.assert_called_once()
-    mock_comp.assert_called_once()
+    assert db.create_pool.await_count == 1  # no retry loop
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert len(flows) == 1
+    assert flows[0]["context"]["source"] == SOURCE_REAUTH
+    assert flows[0]["context"]["entry_id"] == config_entry.entry_id
+
+    # Events are still queued while waiting for new credentials.
+    hass.states.async_set("sensor.temperature", "21.5")
+    await hass.async_block_till_done()
+    assert _queued(runtime, "sensor.temperature")
 
 
-async def test_setup_entry_connection_failure(
+async def test_auth_error_during_migration_starts_reauth(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Credentials rejected after the pool exists (e.g. password changed) also reauth."""
+    db.migrate.side_effect = asyncpg.InvalidPasswordError("password authentication failed")
+
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    await _wait_for(lambda: runtime.supervisor.state is SupervisorState.AUTH_FAILED)
+    assert runtime.exporter.state is WriterState.STARTING
+    await hass.async_block_till_done()
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+
+
+async def test_undefined_table_triggers_remigrate(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
+    db: DbMocks,
+    mock_conn: AsyncMock,
 ) -> None:
-    """Test setup fails gracefully when database is unreachable."""
-    config_entry.add_to_hass(hass)
+    """A write hitting a missing table makes the supervisor re-run migrations."""
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    assert db.migrate.await_count == 1
 
-    with patch(
-        "custom_components.timescaledb_exporter._create_pool",
-        side_effect=OSError("Connection refused"),
-    ):
-        assert not await hass.config_entries.async_setup(config_entry.entry_id)
-        await hass.async_block_till_done()
+    calls = 0
 
-    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    async def execute(sql, *args, **kwargs):
+        nonlocal calls
+        if sql == WRITE_STATES_SQL:
+            calls += 1
+            if calls == 1:
+                raise asyncpg.UndefinedTableError('relation "ha_states" does not exist')
+        return "INSERT 0 1"
+
+    mock_conn.execute.side_effect = execute
+
+    hass.states.async_set("sensor.temperature", "21.5")
+    await hass.async_block_till_done()
+    async with asyncio.timeout(5):
+        await runtime.exporter.flush()
+        await _wait_for(lambda: db.migrate.await_count == 2)
+        await runtime.supervisor.wait_ready()
+        await runtime.exporter.flush()
+
+    assert runtime.exporter.queue_size == 0
+    assert runtime.exporter.stats.total_writes >= 1
+    assert db.retention.await_count == 2
 
 
-async def test_setup_entry_migration_failure(
-    hass: HomeAssistant,
-    config_entry: MockConfigEntry,
-    mock_pool: MagicMock,
+async def test_request_remigrate_ignored_unless_ready(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
 ) -> None:
-    """Test setup fails gracefully when migration fails."""
-    config_entry.add_to_hass(hass)
+    """Requests while connecting are ignored (a migration is pending anyway)."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    supervisor = config_entry.runtime_data.supervisor
+    supervisor.request_remigrate()
+    assert not supervisor._remigrate.is_set()
 
-    with (
-        patch(
-            "custom_components.timescaledb_exporter._create_pool",
-            return_value=mock_pool,
-        ),
-        patch("custom_components.timescaledb_exporter.MigrationManager") as mock_migration_cls,
-        patch("custom_components.timescaledb_exporter.apply_retention_policies"),
-        patch("custom_components.timescaledb_exporter.apply_compression_policy"),
-    ):
-        mock_migration = AsyncMock()
-        mock_migration.migrate = AsyncMock(side_effect=Exception("Migration failed"))
-        mock_migration_cls.return_value = mock_migration
 
-        assert not await hass.config_entries.async_setup(config_entry.entry_id)
-        await hass.async_block_till_done()
+async def test_ready_callbacks(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """Ready callbacks run on every READY, and at once if already READY."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    supervisor = config_entry.runtime_data.supervisor
 
-    assert config_entry.state is ConfigEntryState.SETUP_RETRY
-    # Pool should be closed on migration failure
-    mock_pool.close.assert_called_once()
+    early = AsyncMock()
+    failing = AsyncMock(side_effect=RuntimeError("callback bug"))
+    supervisor.add_ready_callback(failing)
+    supervisor.add_ready_callback(early)
+
+    db.create_pool.side_effect = None
+    async with asyncio.timeout(5):
+        await supervisor.wait_ready()
+        await _wait_for(lambda: early.await_count == 1)
+    early.assert_awaited_with(mock_pool)  # a failing callback doesn't stop the others
+
+    late = AsyncMock()
+    remove = supervisor.add_ready_callback(late)
+    await hass.async_block_till_done()
+    late.assert_awaited_once_with(mock_pool)
+
+    remove()
+    supervisor.request_remigrate()
+    async with asyncio.timeout(5):
+        await _wait_for(lambda: early.await_count == 2)
+    late.assert_awaited_once()
+
+
+async def test_options_update_applies_policies_only_when_ready(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """Policy changes wait for the next migration cycle while not READY."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+
+    hass.config_entries.async_update_entry(
+        config_entry,
+        options={**config_entry.options, "excluded_domains": ["automation"]},
+    )
+    await hass.async_block_till_done()
+    db.retention.assert_not_awaited()
+    assert runtime.exporter.is_excluded("automation.foo")
+
+    db.create_pool.side_effect = None
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    assert db.retention.await_count == 1
+
+    hass.config_entries.async_update_entry(
+        config_entry, options={**config_entry.options, "retention_raw_days": 30}
+    )
+    await hass.async_block_till_done()
+    assert db.retention.await_count == 2
+    assert db.retention.await_args.kwargs["retention_raw_days"] == 30
 
 
 async def test_unload_entry(
-    hass: HomeAssistant,
-    config_entry: MockConfigEntry,
-    mock_pool: MagicMock,
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
 ) -> None:
-    """Test unloading a config entry cleans up resources."""
-    config_entry.add_to_hass(hass)
+    """Unloading stops the supervisor, drains the writer and closes the pool."""
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
 
-    with (
-        patch(
-            "custom_components.timescaledb_exporter._create_pool",
-            return_value=mock_pool,
-        ),
-        patch("custom_components.timescaledb_exporter.MigrationManager") as mock_migration_cls,
-        patch("custom_components.timescaledb_exporter.apply_retention_policies"),
-        patch("custom_components.timescaledb_exporter.apply_compression_policy"),
-    ):
-        mock_migration = AsyncMock()
-        mock_migration.migrate = AsyncMock(return_value=0)
-        mock_migration_cls.return_value = mock_migration
-
-        assert await hass.config_entries.async_setup(config_entry.entry_id)
-        await hass.async_block_till_done()
-
-    assert config_entry.state is ConfigEntryState.LOADED
-
-    # Unload
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     await hass.async_block_till_done()
 
     assert config_entry.state is ConfigEntryState.NOT_LOADED
-    # Pool should be closed via async_on_unload callback
-    mock_pool.close.assert_called()
+    mock_pool.close.assert_awaited_once()
+    assert runtime.pool is None
+
+
+async def test_unload_while_connecting(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    """Unloading before the DB was ever reachable works and closes nothing."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.NOT_LOADED
+    mock_pool.close.assert_not_awaited()
+
+
+async def test_diagnostics_without_pool(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Diagnostics work while the DB isn't connected."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+
+    diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert diag["supervisor"] == {"state": "connecting"}
+    assert diag["exporter"]["state"] == "starting"
+    assert diag["pool"] is None
+    assert "not connected" in diag["database"]["error"]
+    assert diag["config_entry"]["password"] == "**REDACTED**"

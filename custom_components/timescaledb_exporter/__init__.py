@@ -2,41 +2,24 @@
 
 from __future__ import annotations
 
-import json
 import logging
 
 import asyncpg
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME, Platform
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import (
     CONF_BATCH_SIZE,
-    CONF_COMPRESSION_AFTER_DAYS,
-    CONF_DATABASE,
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
     CONF_FLUSH_INTERVAL,
-    CONF_RETENTION_DAILY_DAYS,
-    CONF_RETENTION_HOURLY_DAYS,
-    CONF_RETENTION_RAW_DAYS,
-    CONF_SSL,
     DEFAULT_BATCH_SIZE,
-    DEFAULT_COMPRESSION_AFTER_DAYS,
     DEFAULT_FLUSH_INTERVAL,
-    DEFAULT_RETENTION_DAILY_DAYS,
-    DEFAULT_RETENTION_HOURLY_DAYS,
-    DEFAULT_RETENTION_RAW_DAYS,
     DOMAIN,  # noqa: F401 - used by HA integration loader
 )
-from .db import (
-    MigrationManager,
-    TimescaleExporter,
-    apply_compression_policy,
-    apply_retention_policies,
-)
-from .db.serialize import json_dumps
+from .db import TimescaleExporter
+from .db.connection import ConnectionSupervisor
 from .listener import async_setup_listener
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,119 +35,64 @@ class TimescaleExporterRuntimeData:
 
     def __init__(
         self,
-        pool: asyncpg.Pool,
         exporter: TimescaleExporter,
+        supervisor: ConnectionSupervisor,
     ) -> None:
         """Initialize runtime data."""
-        self.pool = pool
         self.exporter = exporter
+        self.supervisor = supervisor
 
-
-async def _create_pool(data: dict) -> asyncpg.Pool:
-    """Create an asyncpg connection pool with JSONB codec support."""
-    ssl_context: bool | str = "require" if data.get(CONF_SSL) else False
-
-    async def init_connection(conn: asyncpg.Connection) -> None:
-        await conn.set_type_codec(
-            "jsonb",
-            encoder=json_dumps,
-            decoder=json.loads,
-            schema="pg_catalog",
-        )
-        await conn.execute("SET timezone = 'UTC'")
-
-    return await asyncpg.create_pool(
-        host=data[CONF_HOST],
-        port=int(data[CONF_PORT]),
-        user=data[CONF_USERNAME],
-        password=data[CONF_PASSWORD],
-        database=data[CONF_DATABASE],
-        ssl=ssl_context,
-        min_size=2,
-        max_size=10,
-        command_timeout=60,
-        init=init_connection,
-    )
+    @property
+    def pool(self) -> asyncpg.Pool | None:
+        """Return the connection pool, or None while the database isn't connected."""
+        return self.supervisor.pool
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfigEntry) -> bool:
-    """Set up TimescaleDB Exporter from a config entry."""
-    # 1. Create connection pool
-    try:
-        pool = await _create_pool(entry.data)
-    except (OSError, asyncpg.PostgresError, TimeoutError) as err:
-        raise ConfigEntryNotReady(
-            f"Cannot connect to TimescaleDB at {entry.data[CONF_HOST]}: {err}"
-        ) from err
+    """Set up TimescaleDB Exporter from a config entry.
 
-    # 2. Run database migrations
-    try:
-        migration_manager = MigrationManager(pool)
-        applied = await migration_manager.migrate()
-        if applied:
-            _LOGGER.info("Applied %d database migration(s)", applied)
-    except Exception as err:
-        await pool.close()
-        raise ConfigEntryNotReady(f"Database migration failed: {err}") from err
-
-    # 3. Apply retention and compression policies from options
+    Never waits for the database: events are queued from the start, and the
+    connection supervisor connects and migrates in the background (WP3).
+    """
     options = entry.options
-    try:
-        await apply_retention_policies(
-            pool,
-            retention_raw_days=options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS),
-            retention_hourly_days=options.get(
-                CONF_RETENTION_HOURLY_DAYS, DEFAULT_RETENTION_HOURLY_DAYS
-            ),
-            retention_daily_days=options.get(
-                CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS
-            ),
-        )
-        await apply_compression_policy(
-            pool,
-            compression_after_days=options.get(
-                CONF_COMPRESSION_AFTER_DAYS, DEFAULT_COMPRESSION_AFTER_DAYS
-            ),
-        )
-    except Exception:
-        _LOGGER.warning("Failed to apply policies, using migration defaults", exc_info=True)
 
-    # 4. Create the exporter
+    # 1. The exporter starts without a pool (STARTING) and only queues.
+    def _request_remigrate() -> None:
+        supervisor.request_remigrate()
+
     exporter = TimescaleExporter(
-        pool=pool,
+        pool=None,
         batch_size=options.get(CONF_BATCH_SIZE, DEFAULT_BATCH_SIZE),
         flush_interval=options.get(CONF_FLUSH_INTERVAL, DEFAULT_FLUSH_INTERVAL),
         excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
         excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
+        on_undefined_table=_request_remigrate,
     )
-
-    # 5. Start the exporter flush loop
+    supervisor = ConnectionSupervisor(hass, entry, exporter)
     await exporter.start()
+    entry.runtime_data = TimescaleExporterRuntimeData(exporter=exporter, supervisor=supervisor)
 
-    # 6. Register the state change listener
-    unsub_listener = async_setup_listener(hass, exporter)
-
-    # 7. Store runtime data
-    entry.runtime_data = TimescaleExporterRuntimeData(
-        pool=pool,
-        exporter=exporter,
-    )
-
-    # 8. Register cleanup
-    async def _async_close_pool() -> None:
+    # 2. Cleanup, in order: stop the supervisor, drain the writer, close the pool.
+    #    on_unload callbacks run last-registered first, so registering this
+    #    before the listener removes the listener before the writer drains.
+    async def _async_shutdown() -> None:
+        await supervisor.stop()
         await exporter.stop()
-        await pool.close()
+        await supervisor.close()
 
-    entry.async_on_unload(unsub_listener)
-    entry.async_on_unload(_async_close_pool)
+    entry.async_on_unload(_async_shutdown)
 
-    # 9. Listen for options updates
+    # 3. Capture state changes immediately.
+    entry.async_on_unload(async_setup_listener(hass, exporter))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
-    # 10. Forward sensor platform
+    # 4. Connect, migrate and apply policies in the background.
+    supervisor.start()
+
+    # 5. Forward the sensor platform.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    _LOGGER.info("TimescaleDB Exporter started successfully")
+    _LOGGER.info("TimescaleDB Exporter started; connecting to the database in the background")
     return True
 
 
@@ -175,30 +103,16 @@ async def _async_options_updated(
     runtime: TimescaleExporterRuntimeData = entry.runtime_data
     options = entry.options
 
-    # Update in-memory filters
     runtime.exporter.update_filters(
         excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
         excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
     )
 
-    # Apply retention and compression policy changes to the database
+    # Policies are applied now if the database is ready; otherwise the next
+    # migration cycle applies the current options.
     try:
-        await apply_retention_policies(
-            runtime.pool,
-            retention_raw_days=options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS),
-            retention_hourly_days=options.get(
-                CONF_RETENTION_HOURLY_DAYS, DEFAULT_RETENTION_HOURLY_DAYS
-            ),
-            retention_daily_days=options.get(
-                CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS
-            ),
-        )
-        await apply_compression_policy(
-            runtime.pool,
-            compression_after_days=options.get(
-                CONF_COMPRESSION_AFTER_DAYS, DEFAULT_COMPRESSION_AFTER_DAYS
-            ),
-        )
+        if not await runtime.supervisor.async_apply_policies():
+            _LOGGER.debug("Database not ready; policies will be applied once it is")
     except Exception:
         _LOGGER.exception("Failed to apply updated policies to TimescaleDB")
 
