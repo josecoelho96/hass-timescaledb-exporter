@@ -414,6 +414,10 @@ class TimescaleExporter:
             self._refresh_task = None
 
         leftover = await self.drain(drain_timeout)
+        # Cancelling the flush loop can skip the stats update after a spool
+        # operation that already finished in the executor (a replayed segment
+        # deleted, for example); bring the stats up to date.
+        self._sync_spool_stats()
         if leftover:
             _LOGGER.warning(
                 "TimescaleDB exporter stopped with %d unwritten state change(s)", len(leftover)
