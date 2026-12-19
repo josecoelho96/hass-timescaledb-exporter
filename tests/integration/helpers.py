@@ -9,6 +9,12 @@ import asyncpg
 
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 
+# Pool settings for tests that cut the connection, matching create_pool() in
+# db/connection.py. Since asyncpg 0.32 a pool keeps min_size connections open by
+# reconnecting in the background; during a simulated outage those attempts fail
+# with errors nobody retrieves, which fails the test at teardown.
+OUTAGE_POOL = {"init_size": 1, "min_size": 0, "max_size": 2}
+
 # A TimescaleDB job runs in a background worker whose backend_type is the job's
 # application name, e.g. "Refresh Continuous Aggregate Policy [1002]".
 _RUNNING_JOBS_SQL = """

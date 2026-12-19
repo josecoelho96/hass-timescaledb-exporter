@@ -18,7 +18,7 @@ from custom_components.timescaledb_exporter.db.migrations.manager import Migrati
 from custom_components.timescaledb_exporter.db.writer import StateChange, TimescaleExporter
 from custom_components.timescaledb_exporter.spool import DiskSpool
 
-from .helpers import OutageProxy, migrate
+from .helpers import OUTAGE_POOL, OutageProxy, migrate
 
 pytestmark = pytest.mark.integration
 
@@ -168,7 +168,7 @@ async def test_outage_and_restart_lose_nothing(
                 await asyncio.sleep(0.005)
 
     # ── First run: the DB goes away and stays away. ──
-    pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=2)
+    pool = await asyncpg.create_pool(dsn=dsn, **OUTAGE_POOL)
     spool = make_spool(tmp_path)
     await spool.load()
     exporter = TimescaleExporter(
@@ -201,7 +201,7 @@ async def test_outage_and_restart_lose_nothing(
 
     # The DB comes back.
     proxy.restore()
-    pool2 = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=2)
+    pool2 = await asyncpg.create_pool(dsn=dsn, **OUTAGE_POOL)
     try:
         exporter2.set_pool(pool2)
         await wait_for(lambda: spool2.pending_records == 0 and exporter2.queue_size == 0)

@@ -1,6 +1,7 @@
 {
   "domain": "timescaledb_exporter",
   "name": "TimescaleDB Exporter",
+  "categories": ["diy_makers.web_data_connectors"],
   "codeowners": ["@josecoelho96"],
   "config_flow": true,
   "dependencies": [],

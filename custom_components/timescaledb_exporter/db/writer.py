@@ -776,7 +776,19 @@ class TimescaleExporter:
         if end <= start:
             return
         items = list(islice(self._queue, start, end))
-        persisted = await self._spool.append(items)
+        append = asyncio.ensure_future(self._spool.append(items))
+        try:
+            persisted = await asyncio.shield(append)
+        except asyncio.CancelledError:
+            # stop() cancelled the flush loop, but the write in the executor can't
+            # be undone. Finish it and take the items off the queue before
+            # stopping, or stop() would hand them back and they'd be spooled twice.
+            self._finish_spooling(items, await append)
+            raise
+        self._finish_spooling(items, persisted)
+
+    def _finish_spooling(self, items: list[QueueItem], persisted: int) -> None:
+        """Remove the first ``persisted`` of ``items`` from the queue, now on disk."""
         self._sync_spool_stats()
         if persisted <= 0:
             return

@@ -18,7 +18,7 @@ from custom_components.timescaledb_exporter.db import writer as writer_module
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 from custom_components.timescaledb_exporter.db.writer import StateChange, TimescaleExporter
 
-from .helpers import OutageProxy, migrate
+from .helpers import OUTAGE_POOL, OutageProxy, migrate
 
 pytestmark = pytest.mark.integration
 
@@ -227,7 +227,7 @@ async def test_outage_loses_no_events(
     # Keep the post-outage wait short; the real cap (60 s) is covered by unit tests.
     monkeypatch.setattr(writer_module, "MAX_BACKOFF", 5)
     proxy, dsn = outage_proxy
-    pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=2)
+    pool = await asyncpg.create_pool(dsn=dsn, **OUTAGE_POOL)
     exporter = TimescaleExporter(pool=pool, batch_size=100, flush_interval=0.2)
     await exporter.start()
 
