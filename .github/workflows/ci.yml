@@ -17,35 +17,46 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
       - run: pip install pre-commit
       - run: pre-commit run --all-files
 
   test:
+    name: test (Python ${{ matrix.python-version }}, Home Assistant ${{ matrix.home-assistant }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # pytest-homeassistant-custom-component pins one Home Assistant version per
+        # release. Unpinned, pip picks the newest release for that Python.
+        include:
+          - python-version: "3.13"
+            home-assistant: "2025.2.0 (minimum)"
+            helper: "pytest-homeassistant-custom-component==0.13.210"
+          - python-version: "3.13"
+            home-assistant: "newest for 3.13"
+          - python-version: "3.14"
+            home-assistant: "newest"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev]" ${{ matrix.helper }}
       - name: Run unit tests
         run: pytest tests/ -m "not integration" --cov --cov-report=xml -vv
       - name: Upload coverage
-        if: matrix.python-version == '3.12'
-        uses: codecov/codecov-action@v4
+        if: matrix.home-assistant == 'newest'
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.xml
+          files: ./coverage.xml
 
   integration-test:
     runs-on: ubuntu-latest
@@ -64,10 +75,10 @@ jobs:
           --health-timeout=5s
           --health-retries=5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
       - name: Install dependencies
         run: pip install -e ".[dev]"
@@ -83,7 +94,7 @@ jobs:
   validate-hassfest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Remove tests (hassfest conflicts)
         run: rm -rf tests
       - uses: home-assistant/actions/hassfest@master
@@ -91,7 +102,7 @@ jobs:
   validate-hacs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: hacs/action@main
         with:
           category: integration

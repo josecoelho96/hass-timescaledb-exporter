@@ -95,7 +95,11 @@ async def create_pool(data: Mapping[str, Any]) -> asyncpg.Pool:
         password=data[CONF_PASSWORD],
         database=data[CONF_DATABASE],
         ssl=ssl_context,
-        min_size=2,
+        # Open two connections up front but let the pool drain to zero. Since
+        # asyncpg 0.32, min_size is a floor the pool reconnects to in the
+        # background; reconnecting is the supervisor's job, not the pool's.
+        init_size=2,
+        min_size=0,
         max_size=10,
         command_timeout=60,
         init=init_connection,

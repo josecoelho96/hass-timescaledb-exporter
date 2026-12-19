@@ -25,7 +25,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 
 ## Requirements
 
-- Home Assistant 2024.4.0 or later
+- Home Assistant 2025.2.0 or later
 - TimescaleDB 2.13+ (PostgreSQL 16 or 17 recommended)
 
 ## Installation
@@ -154,7 +154,7 @@ A pre-built Grafana dashboard is included in `grafana/dashboard.json`.
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.14 (3.13 also works, but tests an older Home Assistant)
 - Docker & Docker Compose
 - VS Code with Dev Containers extension (optional)
 
@@ -194,7 +194,7 @@ pre-commit run --all-files
 ### DevContainer
 
 Open the repo in VS Code and select **Reopen in Container** when prompted. The devcontainer:
-- Installs Python 3.12 with all dev dependencies in a virtual environment
+- Installs Python 3.14 with all dev dependencies in a virtual environment
 - Has Docker-in-Docker for running TimescaleDB
 - Forwards ports 8123 (HA) and 5432 (TimescaleDB)
 

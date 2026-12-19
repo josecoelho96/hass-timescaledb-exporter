@@ -44,12 +44,13 @@ All notable changes to this project will be documented in this file.
 - NaN and ±Infinity states store a NULL `state_numeric`, and NaN/Infinity in attributes become `null` instead of failing the batch (B6).
 - `\x00` in states, entity ids, context ids and attributes is removed instead of failing the batch (B7).
 - V008 no longer fails forever when a user has dropped one of the v1 continuous aggregates by hand: the renames use `IF EXISTS` and the policy removals check the view exists (D4).
-- The minimum Home Assistant version is now declared as 2024.4.0 instead of 2024.1.0. The integration never worked on older versions: the config flow failed to load because `ConfigFlowResult` doesn't exist there.
 - Integration tests: migrations retry on the V005/V007 job deadlock on a fresh DB (D1), and the cleanup fixture waits for running TimescaleDB jobs before dropping objects (D2).
 - `ha_states_hourly` and `ha_states_daily` `avg_value` is now weighted by sample count instead of being an unweighted mean of means (B4).
 
 ### Changed
 
+- The minimum Home Assistant version is now 2025.2.0, the first release on Python 3.13 (0.1.1 declared 2024.1.0, but never worked before 2024.4: the config flow failed to load because `ConfigFlowResult` doesn't exist there). CI tests the minimum, the newest release for Python 3.13 and the newest release overall.
+- asyncpg 0.32.0 (was 0.31.0).
 - `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.
 - The in-memory write queue now holds 50,000 state changes instead of 10,000. A typical queued event takes about 0.5 KB. With the disk spool, the queue only needs to absorb bursts; long outages spill to disk.
 - When the in-memory queue is full, the **oldest** queued state change is dropped to make room, instead of the newest.

@@ -238,10 +238,12 @@ def entry(hass: HomeAssistant, mock_config_data: dict) -> MockConfigEntry:
 
 
 async def _start(hass: HomeAssistant, entry: MockConfigEntry, source: str):
+    # Home Assistant passes the entry data to a reauth flow, but starts a
+    # reconfigure flow with none: data there would be taken as submitted input.
     return await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": source, "entry_id": entry.entry_id},
-        data=dict(entry.data),
+        data=dict(entry.data) if source == SOURCE_REAUTH else None,
     )
 
 
