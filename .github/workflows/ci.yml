@@ -26,12 +26,21 @@ jobs:
       - run: pre-commit run --all-files
 
   test:
+    name: test (Python ${{ matrix.python-version }}, Home Assistant ${{ matrix.home-assistant }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # pytest-homeassistant-custom-component pins one Home Assistant version per
-        # release, newest for that Python: 3.14 gets a current one, 3.12 gets 2025.1.
-        python-version: ["3.12", "3.14"]
+        # release. Unpinned, pip picks the newest release for that Python.
+        include:
+          - python-version: "3.13"
+            home-assistant: "2025.2.0 (minimum)"
+            helper: "pytest-homeassistant-custom-component==0.13.210"
+          - python-version: "3.13"
+            home-assistant: "newest for 3.13"
+          - python-version: "3.14"
+            home-assistant: "newest"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -39,11 +48,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev]" ${{ matrix.helper }}
       - name: Run unit tests
         run: pytest tests/ -m "not integration" --cov --cov-report=xml -vv
       - name: Upload coverage
-        if: matrix.python-version == '3.14'
+        if: matrix.home-assistant == 'newest'
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

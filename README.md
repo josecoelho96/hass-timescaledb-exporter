@@ -25,7 +25,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 
 ## Requirements
 
-- Home Assistant 2024.4.0 or later
+- Home Assistant 2025.2.0 or later
 - TimescaleDB 2.13+ (PostgreSQL 16 or 17 recommended)
 
 ## Installation
@@ -154,7 +154,7 @@ A pre-built Grafana dashboard is included in `grafana/dashboard.json`.
 
 ### Prerequisites
 
-- Python 3.14 (the integration itself runs on Python 3.12+; the test suite needs 3.14 to run against a current Home Assistant)
+- Python 3.14 (3.13 also works, but tests an older Home Assistant)
 - Docker & Docker Compose
 - VS Code with Dev Containers extension (optional)
 

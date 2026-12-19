@@ -8,7 +8,7 @@ version = "0.1.1"
 description = "Home Assistant custom integration to export state changes to TimescaleDB for long-term storage"
 readme = "README.md"
 license = {text = "MIT"}
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = [
     "asyncpg==0.32.0",
 ]
@@ -19,7 +19,8 @@ dev = [
     # pytest-homeassistant-custom-component; keep these floors loose.
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
-    "pytest-homeassistant-custom-component>=0.13.150,<0.14",
+    # 0.13.210 tests Home Assistant 2025.2.0, the minimum version supported.
+    "pytest-homeassistant-custom-component>=0.13.210,<0.14",
     "pytest-cov>=4.1",
     "pytest-timeout>=2.2",
     "testcontainers[postgres]>=4.15",
@@ -46,7 +47,7 @@ markers = [
 [tool.ruff]
 fix = true
 line-length = 100
-target-version = "py312"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = [
@@ -67,7 +68,7 @@ force-sort-within-sections = true
 known-first-party = ["custom_components.timescaledb_exporter"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_return_any = true

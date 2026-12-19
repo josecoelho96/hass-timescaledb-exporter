@@ -172,17 +172,6 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    def _flow_entry(self) -> ConfigEntry:
-        """Return the entry a reauth or reconfigure flow is for.
-
-        Looked up from the flow context rather than with _get_reauth_entry()
-        and _get_reconfigure_entry(), which need Home Assistant 2024.11.
-        """
-        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
-        if entry is None:  # pragma: no cover - HA always passes a valid entry_id
-            raise RuntimeError("config entry for this flow no longer exists")
-        return entry
-
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Start reauth after the database rejected the stored credentials."""
         return await self.async_step_reauth_confirm()
@@ -191,7 +180,7 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Ask for a new username and password."""
-        entry = self._flow_entry()
+        entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -229,7 +218,7 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
 
         The password field starts empty; leaving it empty keeps the stored one.
         """
-        entry = self._flow_entry()
+        entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -262,15 +251,11 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Create the options flow."""
-        return TimescaleDBExporterOptionsFlow(config_entry)
+        return TimescaleDBExporterOptionsFlow()
 
 
 class TimescaleDBExporterOptionsFlow(OptionsFlow):
     """Handle options flow for TimescaleDB Exporter."""
-
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize options flow."""
-        self._config_entry = config_entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
@@ -300,7 +285,7 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                     user_input[key] = int(user_input[key])
             return self.async_create_entry(data=user_input)
 
-        current = self._config_entry.options
+        current = self.config_entry.options
 
         options_schema = vol.Schema(
             {
