@@ -6,11 +6,16 @@ import asyncio
 import logging
 
 import asyncpg
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE, Platform
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
+from homeassistant.helpers.typing import ConfigType
+import voluptuous as vol
 
 from .const import (
+    ATTR_INCLUDE_AGGREGATES,
     CONF_BATCH_SIZE,
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
@@ -19,16 +24,27 @@ from .const import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_SPOOL_MAX_MB,
-    DOMAIN,  # noqa: F401 - used by HA integration loader
+    DOMAIN,
+    ISSUE_LEGACY_DATA_READY_TO_DROP,
+    SERVICE_DROP_LEGACY_DATA,
+    SupervisorState,
 )
 from .db import TimescaleExporter
+from .db.backfill import LegacyBackfill, LegacyDropRefused, drop_legacy_data
 from .db.connection import ConnectionSupervisor
+from .db.housekeeping import Housekeeping
 from .listener import async_setup_listener
 from .spool import DiskSpool, spool_directory
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+DROP_LEGACY_DATA_SCHEMA = vol.Schema(
+    {vol.Optional(ATTR_INCLUDE_AGGREGATES, default=False): cv.boolean}
+)
 
 
 type TimescaleDBExporterConfigEntry = ConfigEntry[TimescaleExporterRuntimeData]
@@ -42,16 +58,68 @@ class TimescaleExporterRuntimeData:
         exporter: TimescaleExporter,
         supervisor: ConnectionSupervisor,
         spool: DiskSpool,
+        backfill: LegacyBackfill,
+        housekeeping: Housekeeping,
     ) -> None:
         """Initialize runtime data."""
         self.exporter = exporter
         self.supervisor = supervisor
         self.spool = spool
+        self.backfill = backfill
+        self.housekeeping = housekeeping
 
     @property
     def pool(self) -> asyncpg.Pool | None:
         """Return the connection pool, or None while the database isn't connected."""
         return self.supervisor.pool
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the integration's services."""
+
+    async def _async_drop_legacy_data(call: ServiceCall) -> None:
+        await _async_handle_drop_legacy_data(hass, call)
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DROP_LEGACY_DATA,
+        _async_drop_legacy_data,
+        schema=DROP_LEGACY_DATA_SCHEMA,
+    )
+    return True
+
+
+async def _async_handle_drop_legacy_data(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Drop the legacy table and aggregates once the backfill is done (WP5)."""
+    entries = [
+        entry
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.state is ConfigEntryState.LOADED
+    ]
+    if not entries:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_loaded")
+    supervisor = entries[0].runtime_data.supervisor
+    pool = supervisor.pool
+    if supervisor.state != SupervisorState.READY or pool is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="database_not_ready"
+        )
+
+    async with pool.acquire() as conn:
+        try:
+            dropped = await drop_legacy_data(conn, call.data[ATTR_INCLUDE_AGGREGATES])
+        except LegacyDropRefused as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key=err.key,
+                translation_placeholders=err.placeholders,
+            ) from err
+
+    ir.async_delete_issue(hass, DOMAIN, ISSUE_LEGACY_DATA_READY_TO_DROP)
+    if dropped:
+        _LOGGER.info("Dropped the legacy TimescaleDB data (ha_states_legacy and its aggregates)")
+    else:
+        _LOGGER.info("No legacy TimescaleDB data left to drop")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfigEntry) -> bool:
@@ -85,13 +153,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         spool=spool,
     )
     supervisor = ConnectionSupervisor(hass, entry, exporter)
+    # WP5: the legacy backfill and the daily housekeeping start once the
+    # database is READY; their ready callbacks only start background tasks.
+    backfill = LegacyBackfill(hass, entry, exporter, spool)
+    housekeeping = Housekeeping(
+        hass,
+        entry,
+        lambda: supervisor.pool if supervisor.state == SupervisorState.READY else None,
+    )
+    supervisor.add_ready_callback(backfill.async_on_ready)
+    supervisor.add_ready_callback(housekeeping.async_on_ready)
     await exporter.start()
     entry.runtime_data = TimescaleExporterRuntimeData(
-        exporter=exporter, supervisor=supervisor, spool=spool
+        exporter=exporter,
+        supervisor=supervisor,
+        spool=spool,
+        backfill=backfill,
+        housekeeping=housekeeping,
     )
 
     # 2. Cleanup, in order: stop the supervisor, drain the writer (what it
-    #    can't write in time goes to the spool), close the pool. It runs once:
+    #    can't write in time goes to the spool), close the pool. The backfill
+    #    and housekeeping tasks are stopped first, so they release their
+    #    connections before the pool closes (Home Assistant cancels background
+    #    tasks only after the unload callbacks). It runs once:
     #    at EVENT_HOMEASSISTANT_FINAL_WRITE, since Home Assistant doesn't
     #    unload config entries when it stops, or on unload, whichever is first.
     #    on_unload callbacks run last-registered first, so registering this
@@ -99,6 +184,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     shutdown_task: asyncio.Task[None] | None = None
 
     async def _async_stop_writing() -> None:
+        await backfill.stop()
+        await housekeeping.stop()
         await supervisor.stop()
         leftover = await exporter.stop()
         if leftover:

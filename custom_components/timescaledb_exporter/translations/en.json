@@ -97,5 +97,41 @@
         "name": "Last flush"
       }
     }
+  },
+  "issues": {
+    "legacy_data_ready_to_drop": {
+      "title": "Legacy TimescaleDB data can be dropped",
+      "description": "The legacy state history (`ha_states_legacy` and its `*_legacy` continuous aggregates) has been copied into the new schema, and the aggregates have been rebuilt. The legacy data still takes disk space. To free it, call the `timescaledb_exporter.drop_legacy_data` action. If the legacy aggregates hold history older than the copied data (it was older than the raw data retention), the action refuses unless you set `include_aggregates: true` to accept losing it."
+    },
+    "backfill_failed": {
+      "title": "Copying the legacy TimescaleDB data failed",
+      "description": "The background copy of the legacy state history into the new schema failed 5 times in a row and is paused until Home Assistant restarts. It resumes from where it stopped. Live state changes are not affected.\n\nLast error: {error}"
+    }
+  },
+  "services": {
+    "drop_legacy_data": {
+      "name": "Drop legacy data",
+      "description": "Drops the legacy state history (ha_states_legacy and its continuous aggregates) once it has been copied into the new schema. This can't be undone.",
+      "fields": {
+        "include_aggregates": {
+          "name": "Include aggregates",
+          "description": "Also accept losing aggregated history that exists only in the legacy continuous aggregates (older than the copied raw data). Without this, the action refuses when there is such history."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "The TimescaleDB Exporter integration isn't loaded."
+    },
+    "database_not_ready": {
+      "message": "TimescaleDB isn't connected yet. Try again once the integration is connected."
+    },
+    "backfill_not_done": {
+      "message": "The legacy data is still being copied (phase: {phase}). It can be dropped once the copy is done."
+    },
+    "legacy_aggregates_have_history": {
+      "message": "{aggregate} holds aggregated history from before {since} that exists nowhere else. Call the action again with include_aggregates set to true to drop it anyway."
+    }
   }
 }

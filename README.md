@@ -42,6 +42,14 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 1. Copy the `custom_components/timescaledb_exporter` directory to your `config/custom_components/` directory
 2. Restart Home Assistant
 
+### Upgrading from v0.1.x
+
+The new version moves your existing data to a new schema. The old table is renamed to `ha_states_legacy` (its aggregates to `*_legacy`), and a background task copies it into the new `ha_states` table, newest data first. Live state changes are written to the new table straight away, and the copy pauses whenever the database is disconnected or queued events are waiting to be written. Depending on your hardware and history size, it takes from minutes to a few hours, and it resumes where it stopped after a restart.
+
+- **Free disk space:** the legacy data stays next to its copy until you drop it, so have free disk space roughly equal to the current size of `ha_states` before upgrading.
+- **Only data inside the raw data retention is copied.** Aggregated history older than that stays in the legacy aggregates until you drop them.
+- When the copy is done, a **Repairs** notice tells you the legacy data can be dropped. Call the `timescaledb_exporter.drop_legacy_data` action to free the space. It refuses if the legacy aggregates hold history that exists nowhere else, unless you set `include_aggregates: true` to accept losing it.
+
 ## Configuration
 
 1. Go to **Settings → Devices & Services → Add Integration**
