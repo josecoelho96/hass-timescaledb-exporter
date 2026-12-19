@@ -6,6 +6,8 @@ All runtime SQL lives here, not inline in Python logic. Schema changes belong in
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 # One round-trip per batch: atomic and idempotent. Attributes arrive as JSON
 # text (so the jsonb codec never sees arrays) and are hashed on the canonical
 # ``jsonb::text``, which matches what spool replay and the legacy backfill
@@ -77,4 +79,157 @@ CAGG_REFRESH_ORDER = (
     "ha_states_daily",
     "ha_state_changes_hourly",
     "ha_state_changes_daily",
+)
+
+# ── Legacy backfill (WP5, db/backfill.py) ───────────────────────────────────
+
+BACKFILL_TASK = "legacy_states_v2"
+
+# Session-level advisory lock: one backfill at a time, even across HA instances.
+BACKFILL_TRY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('ha_backfill'))"
+BACKFILL_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('ha_backfill'))"
+
+BACKFILL_READ_PROGRESS_SQL = """
+SELECT phase, lower_bound, upper_bound, copy_done_from, refresh_done_until,
+       rows_copied, completed_at
+FROM ha_backfill_progress WHERE task = $1
+"""
+
+LEGACY_TABLE_EXISTS_SQL = "SELECT to_regclass('ha_states_legacy') IS NOT NULL"
+
+LEGACY_BOUNDS_SQL = "SELECT min(time) AS lo, max(time) AS hi FROM ha_states_legacy"
+
+BACKFILL_SET_BOUNDS_SQL = """
+UPDATE ha_backfill_progress
+SET lower_bound = $2,
+    upper_bound = $3::timestamptz + INTERVAL '1 microsecond',
+    copy_done_from = $3::timestamptz + INTERVAL '1 microsecond'
+WHERE task = $1
+"""
+
+BACKFILL_SET_COPIED_SQL = """
+UPDATE ha_backfill_progress
+SET copy_done_from = $2, rows_copied = rows_copied + $3
+WHERE task = $1
+"""
+
+BACKFILL_START_REFRESH_SQL = """
+UPDATE ha_backfill_progress
+SET phase = 'refresh', refresh_done_until = $2
+WHERE task = $1
+"""
+
+BACKFILL_SET_REFRESHED_SQL = (
+    "UPDATE ha_backfill_progress SET refresh_done_until = $2 WHERE task = $1"
+)
+
+BACKFILL_SET_DONE_SQL = """
+UPDATE ha_backfill_progress
+SET phase = 'done', completed_at = NOW()
+WHERE task = $1
+"""
+
+# Copy one window [$1, $2) of legacy rows. The 1-day lookback gives the first
+# row of each entity in the window a predecessor for is_state_change. The
+# attribute hash matches WRITE_STATES_SQL (legacy attributes are JSONB already,
+# so attributes::text is the canonical jsonb text). The command tag of the outer
+# INSERT counts the rows copied; legacy duplicates of (entity_id, time) and rows
+# already written live are skipped by ON CONFLICT.
+BACKFILL_COPY_WINDOW_SQL = """
+WITH src AS (
+    SELECT time, entity_id, state, state_numeric, attributes, context_id,
+           state IS DISTINCT FROM LAG(state) OVER (PARTITION BY entity_id ORDER BY time)
+               AS is_change
+    FROM ha_states_legacy
+    WHERE time >= $1::timestamptz - INTERVAL '1 day' AND time < $2::timestamptz
+),
+win AS (
+    SELECT *, CASE WHEN attributes IS NULL THEN NULL ELSE md5(attributes::text)::uuid END
+              AS attributes_id
+    FROM src WHERE time >= $1::timestamptz
+),
+ins_attrs AS (
+    INSERT INTO ha_state_attributes (attributes_id, attributes, first_seen, last_used)
+    SELECT DISTINCT ON (attributes_id) attributes_id, attributes,
+           min(time) OVER (PARTITION BY attributes_id),
+           (max(time) OVER (PARTITION BY attributes_id))::date
+    FROM win WHERE attributes_id IS NOT NULL
+    ON CONFLICT (attributes_id) DO UPDATE
+        SET last_used = GREATEST(ha_state_attributes.last_used, EXCLUDED.last_used)
+        WHERE ha_state_attributes.last_used < EXCLUDED.last_used
+)
+INSERT INTO ha_states (time, entity_id, state, state_numeric, attributes_id, context_id,
+                       is_state_change, origin)
+SELECT time, entity_id, state, state_numeric, attributes_id, context_id, is_change, 'backfill'
+FROM win
+-- Of legacy duplicates, the row inserted first wins: make it the one that
+-- carries the state change (LAG marks the second one of a pair unchanged).
+ORDER BY entity_id, time, is_change DESC
+ON CONFLICT (entity_id, time) DO NOTHING
+"""
+
+# Uncompressed ha_states chunks that are completely copied (they start at or
+# after the copied window's start; the copy runs newest to oldest) and old
+# enough for the compression policy ($2 = now - compression_after_days).
+# Selected by range rather than show_chunks(newer_than, older_than) so a chunk
+# that straddles a window boundary is still compressed, once both sides are in.
+BACKFILL_CHUNKS_TO_COMPRESS_SQL = """
+SELECT format('%I.%I', chunk_schema, chunk_name) AS chunk
+FROM timescaledb_information.chunks
+WHERE hypertable_schema = current_schema() AND hypertable_name = 'ha_states'
+  AND NOT is_compressed
+  AND range_start >= $1::timestamptz AND range_end <= $2::timestamptz
+ORDER BY range_start
+"""
+
+COMPRESS_CHUNK_SQL = "SELECT compress_chunk($1::regclass, if_not_compressed => TRUE)"
+
+# ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────
+
+# Legacy continuous aggregates, top-down (each before the one it's built on).
+LEGACY_CAGGS = (
+    "ha_state_changes_daily_legacy",
+    "ha_state_changes_hourly_legacy",
+    "ha_states_daily_legacy",
+    "ha_states_hourly_legacy",
+    "ha_states_5min_legacy",
+)
+
+REGCLASS_EXISTS_SQL = "SELECT to_regclass($1) IS NOT NULL"
+
+# Bucket width of each legacy continuous aggregate (V005).
+LEGACY_CAGG_BUCKET_WIDTHS = {
+    "ha_state_changes_daily_legacy": timedelta(days=1),
+    "ha_state_changes_hourly_legacy": timedelta(hours=1),
+    "ha_states_daily_legacy": timedelta(days=1),
+    "ha_states_hourly_legacy": timedelta(hours=1),
+    "ha_states_5min_legacy": timedelta(minutes=5),
+}
+
+# Does the aggregate hold buckets that end before the bucket containing $1 (the
+# oldest copied time) starts? Those cover only time that wasn't copied. The
+# bucket containing $1 is rebuilt from the copied rows. Format with a name from
+# LEGACY_CAGGS (identifiers can't be parameters); $2 is its bucket width.
+LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM {cagg} WHERE bucket < time_bucket($2::interval, $1::timestamptz))"
+)
+DROP_LEGACY_CAGG_SQL = "DROP MATERIALIZED VIEW IF EXISTS {cagg} CASCADE"
+# CASCADE also drops the legacy continuous aggregates that are still there.
+DROP_LEGACY_TABLE_SQL = "DROP TABLE IF EXISTS ha_states_legacy CASCADE"
+
+# ── Housekeeping (WP5, db/housekeeping.py) ──────────────────────────────────
+
+# Orphan attributes: not used by any row inside the raw retention (+2 days of
+# slack for rows written around midnight and the retention job's schedule).
+GC_ATTRIBUTES_BATCH_SQL = """
+DELETE FROM ha_state_attributes
+WHERE ctid IN (
+    SELECT ctid FROM ha_state_attributes
+    WHERE last_used < CURRENT_DATE - $1::int
+    LIMIT $2
+)
+"""
+
+PRUNE_DEAD_LETTER_SQL = (
+    "DELETE FROM ha_dead_letter WHERE logged_at < NOW() - make_interval(days => $1)"
 )

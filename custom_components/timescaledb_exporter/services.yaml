@@ -1,0 +1,6 @@
+drop_legacy_data:
+  fields:
+    include_aggregates:
+      default: false
+      selector:
+        boolean:

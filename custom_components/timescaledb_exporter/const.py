@@ -39,6 +39,14 @@ MAX_BATCH_SIZE = 5000
 MIN_SPOOL_MAX_MB = 0
 MAX_SPOOL_MAX_MB = 10240
 
+# Repairs issue ids (WP5)
+ISSUE_LEGACY_DATA_READY_TO_DROP = "legacy_data_ready_to_drop"
+ISSUE_BACKFILL_FAILED = "backfill_failed"
+
+# Services (WP5)
+SERVICE_DROP_LEGACY_DATA = "drop_legacy_data"
+ATTR_INCLUDE_AGGREGATES = "include_aggregates"
+
 # State values to ignore for numeric parsing
 IGNORED_STATES = frozenset({"unavailable", "unknown", "none", ""})
 
@@ -71,3 +79,11 @@ class WriterState(StrEnum):
     CONNECTED = "connected"  # last write succeeded
     RETRYING = "retrying"  # writes failing, for less than 60 s
     DISCONNECTED = "disconnected"  # writes failing for 60 s or more
+
+
+class BackfillPhase(StrEnum):
+    """Phase of the legacy backfill (ha_backfill_progress.phase, WP5)."""
+
+    COPY = "copy"  # copying legacy rows, newest to oldest
+    REFRESH = "refresh"  # refreshing the continuous aggregates over the copied period
+    DONE = "done"
