@@ -558,6 +558,35 @@ async def test_replay_after_reconnect_writes_everything_once(tmp_path: Path) -> 
     assert row[7] == "live"
 
 
+async def test_stop_during_a_segment_delete_leaves_stats_in_step(tmp_path: Path) -> None:
+    """stop() cancelling the flush loop mid-delete still reports the spool as empty."""
+    spool = make_spool(tmp_path)
+    await spool.load()
+    await spool.append([sc(seq=i) for i in range(5)])
+    started, release = threading.Event(), threading.Event()
+    real_delete = spool._delete
+
+    def slow_delete(seg: Any) -> None:
+        real_delete(seg)
+        started.set()
+        release.wait(5)
+
+    spool._delete = slow_delete  # type: ignore[method-assign]
+    db = DedupDB()
+    exporter = TimescaleExporter(pool=db.pool, batch_size=5, flush_interval=0.01, spool=spool)
+    await exporter.start()
+    await wait_for(started.is_set)
+
+    stopping = asyncio.create_task(exporter.stop())
+    await asyncio.sleep(0.05)  # stop() has cancelled the flush loop by now
+    release.set()
+    await stopping
+
+    assert spool.pending_records == 0
+    assert exporter.stats.spool_pending == 0
+    assert exporter.stats.spool_bytes == 0
+
+
 async def test_live_items_are_written_before_replay(tmp_path: Path) -> None:
     spool = make_spool(tmp_path)
     await spool.load()
