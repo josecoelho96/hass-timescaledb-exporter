@@ -18,7 +18,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
   - **Retention policies** — automatically drop old raw data while preserving aggregated summaries
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
 - **Entity metadata tracking** — domain, friendly name, unit, device class
-- **Configurable exclusions** — exclude entities by glob pattern or entire domains
+- **Configurable exclusions** — don't record the states of entities matching a glob pattern, or of entire domains
 - **Diagnostic sensors** — 8 individual entities (status, total writes/errors/retries/dropped, queue size, queue high watermark, last flush) with proper `state_class` for HA long-term statistics
 - **UI-based configuration** — full Config Flow + Options Flow, no YAML needed
 - **Diagnostics** — connection status, queue depth, write stats, database size, compression ratios
@@ -64,6 +64,8 @@ The new version moves your existing data to a new schema. The old table is renam
 
 The integration will automatically run all database migrations on first setup.
 
+Use a separate database for each Home Assistant instance. The tables don't record which instance a row came from, so with a shared database the entities of one instance can be taken for renamed or removed entities of the other.
+
 ### Options
 
 After setup, click **Configure** on the integration to adjust:
@@ -78,6 +80,8 @@ After setup, click **Configure** on the integration to adjust:
 | Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever) |
 | Keep hourly aggregates (days) | 730 | Retention for hourly summaries |
 | Keep daily aggregates (days) | 0 | Retention for daily summaries (0 = forever) |
+
+Exclusions apply to state changes only: renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
 
 ## Database Schema
 
@@ -133,7 +137,39 @@ WHERE entity_id = 'sensor.temperature_living_room'
   AND bucket < NOW()
 GROUP BY hour
 ORDER BY hour;
+
+-- History of an entity across renames (use its current entity_id)
+SELECT s.time, s.state_numeric
+FROM ha_entity_id_history('sensor.living_room_temperature') h
+JOIN ha_states s
+  ON s.entity_id = h.entity_id AND s.time >= h.valid_from AND s.time < h.valid_to
+WHERE s.time > NOW() - INTERVAL '30 days'
+ORDER BY s.time;
 ```
+
+In the aggregates, the bucket in which an entity was renamed has one row for the old id and one for the new. Match every bucket that overlaps an id's time range, and combine the rows:
+
+```sql
+-- Hourly averages of an entity across renames
+SELECT bucket, SUM(sum_value) / SUM(sample_count) AS avg_value,
+       MIN(min_value) AS min_value, MAX(max_value) AS max_value
+FROM (
+    SELECT DISTINCT s.*
+    FROM ha_entity_id_history('sensor.living_room_temperature') h
+    JOIN ha_states_hourly s
+      ON s.entity_id = h.entity_id
+     AND s.bucket > h.valid_from - INTERVAL '1 hour' AND s.bucket < h.valid_to
+    WHERE s.bucket > NOW() - INTERVAL '30 days'
+) b
+GROUP BY bucket
+ORDER BY bucket;
+```
+
+Use the aggregate's bucket size as the interval: `'5 minutes'` for `ha_states_5min`, and `'24 hours'` (not `'1 day'`, which varies with daylight saving time) for `ha_states_daily`. For the `ha_state_changes_*` aggregates, group by `bucket, state` and use `SUM(state_change_count)`. If another entity took over an id, the bucket in which that happened can include data of both; query `ha_states` for exact values.
+
+Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity, even if another entity uses the old id now.
+
+Renames made before upgrading to v0.2.0 aren't known, so those histories aren't linked. To link one, add a row to `ha_entity_renames` with the time of the rename, both ids and `source = 'manual'`.
 
 ## Grafana Dashboard
 
@@ -142,7 +178,7 @@ A pre-built Grafana dashboard is included in `grafana/dashboard.json`.
 ### Panels
 
 - **Database Size** — total database size on disk
-- **Tracked Entities** — count of unique entities seen
+- **Tracked Entities** — count of unique entities that had a state exported
 - **Compression Ratio** — storage savings from compression
 - **Total State Changes (24h)** — event count over the last day
 - **Entity State History** — raw numeric state values for a selected entity

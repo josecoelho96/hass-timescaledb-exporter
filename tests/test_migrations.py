@@ -235,6 +235,15 @@ class TestShippedMigrations:
         assert sql.count("SUM(sum_value) / NULLIF(SUM(sample_count), 0)") == 2
         assert "AVG(avg_value)" not in sql
 
+    async def test_v010_is_transaction_safe(self, shipped: dict[int, Migration]) -> None:
+        """V010 creates the rename table and its functions inside a transaction."""
+        assert shipped[10].name == "entity_registry"
+        sql = shipped[10].sql
+        assert "CREATE TABLE ha_entity_renames (" in sql
+        assert "FUNCTION ha_entity_id_history(" in sql
+        assert "FUNCTION ha_current_entity_id(" in sql
+        assert "CONCURRENTLY" not in sql.upper()
+
     async def test_v008_origin_check_matches_enum(self, shipped: dict[int, Migration]) -> None:
         """The origin CHECK constraint and const.Origin list the same values."""
         match = re.search(r"CHECK \(origin IN \(([^)]*)\)\)", shipped[8].sql)

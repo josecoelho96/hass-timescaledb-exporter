@@ -13,7 +13,9 @@ from custom_components.timescaledb_exporter.db.migrations.manager import Migrati
 # db/connection.py. Since asyncpg 0.32 a pool keeps min_size connections open by
 # reconnecting in the background; during a simulated outage those attempts fail
 # with errors nobody retrieves, which fails the test at teardown.
-OUTAGE_POOL = {"init_size": 1, "min_size": 0, "max_size": 2}
+# No SSL: if a connection attempt is cancelled while asyncpg asks the server for SSL,
+# asyncpg leaves an exception nobody retrieves, which fails the test at teardown.
+OUTAGE_POOL = {"init_size": 1, "min_size": 0, "max_size": 2, "ssl": False}
 
 # A TimescaleDB job runs in a background worker whose backend_type is the job's
 # application name, e.g. "Refresh Continuous Aggregate Policy [1002]".
@@ -118,9 +120,12 @@ async def clean_db(dsn: str) -> None:
             "ha_backfill_progress",
             "ha_lifecycle",
             "ha_entity_metadata",
+            "ha_entity_renames",
             "schema_migrations",
         ):
             await conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+        for function in ("ha_entity_id_history(text)", "ha_current_entity_id(text)"):
+            await conn.execute(f"DROP FUNCTION IF EXISTS {function} CASCADE")
     finally:
         await conn.close()
 
