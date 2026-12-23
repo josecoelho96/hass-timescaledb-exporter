@@ -904,3 +904,53 @@ async def test_mixed_segment_is_replayed_without_refresh_for_old_markers(tmp_pat
     assert list(db.rows) == [("sensor.temp", recent.time)]
     assert exporter.stats.total_replayed == 3
     assert db.refreshes == []
+
+
+async def test_cap_keeps_lifecycle_markers(tmp_path: Path) -> None:
+    """A stop marker lost to the cap would make its run look like a crash."""
+    line_size = len(encode_item(sc(1)))
+    spool = make_spool(tmp_path, max_bytes=line_size * 6)
+    await spool.append([LIFECYCLE, sc(0)])
+    for i in range(1, 30):
+        assert await spool.append([sc(i)]) == 1
+    assert await spool.append([LIFECYCLE, *(sc(i) for i in range(30, 45))]) == 16
+    items = []
+    while segment := await spool.oldest_segment():
+        items += await spool.read_segment(segment)
+        await spool.delete_segment(segment)
+    assert items.count(LIFECYCLE) == 2
+    assert len(items) + spool.dropped_records == 47
+    assert not spool.lost_records
+
+
+@pytest.mark.parametrize(("tail", "lost"), [(b"garbage\n", True), (b'{"k":"s","t', False)])
+async def test_lost_records(tmp_path: Path, tail: bytes, lost: bool) -> None:
+    """A line cut short by a crash isn't something that was saved and then lost."""
+    await make_spool(tmp_path).append([sc(1)])
+    [path] = tmp_path.glob("seg-*.jsonl")  # noqa: ASYNC240
+    with path.open("ab") as f:
+        f.write(tail)
+    spool = make_spool(tmp_path)
+    await spool.load()
+    assert len(await spool.read_segment(await spool.oldest_segment())) == 1
+    assert spool.corrupt_records == 1
+    assert spool.lost_records is lost
+
+
+def test_refresh_pieces_cover_at_least_a_day() -> None:
+    """A remainder of a few hours would be rejected for the daily aggregates."""
+    lo = datetime(2026, 1, 1, tzinfo=UTC)
+    hi = lo + timedelta(days=60, hours=5)
+    middle = lo + timedelta(days=30)
+    assert refresh_pieces(lo, hi) == [(lo, middle), (middle, hi)]
+    hi = lo + timedelta(days=31)
+    assert refresh_pieces(lo, hi) == [(lo, middle), (middle, hi)]
+
+
+async def test_refresh_of_less_than_a_day_is_left_to_the_policies() -> None:
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    now = datetime.now(UTC)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    await refresh_aggregates(conn, today, now)
+    conn.execute.assert_not_awaited()

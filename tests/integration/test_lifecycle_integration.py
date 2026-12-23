@@ -26,6 +26,7 @@ from custom_components.timescaledb_exporter.db import (
     connection as connection_module,
     writer as writer_module,
 )
+from custom_components.timescaledb_exporter.db.aggregates import refresh_aggregates
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 
 from .helpers import OutageProxy, migrate
@@ -143,16 +144,18 @@ async def test_unclean_shutdown_detection(
         """
         INSERT INTO ha_lifecycle (time, event, detail) VALUES
             -- crashed, and the run after it ended before checking
-            ($1, 'exporter_start', '{"run": "crashed", "spool": true}'),
+            ($1, 'exporter_start', '{"run": "crashed", "instance": "ENTRY", "spool": true}'),
             ($2, 'ha_started', '{"run": "crashed"}'),
-            ($3, 'exporter_start', '{"run": "short", "spool": true}'),
+            ($3, 'exporter_start', '{"run": "short", "instance": "ENTRY", "spool": true}'),
             ($4, 'exporter_stop', '{"run": "short"}'),
             -- ended cleanly, with the clock ahead of this run's
-            ($5, 'exporter_start', '{"run": "ahead", "spool": true}'),
+            ($5, 'exporter_start', '{"run": "ahead", "instance": "ENTRY", "spool": true}'),
             ($6, 'exporter_stop', '{"run": "ahead"}'),
             -- no spool: a missing stop marker proves nothing
-            ($7, 'exporter_start', '{"run": "no_spool", "spool": false}')
-        """,
+            ($7, 'exporter_start', '{"run": "no_spool", "instance": "ENTRY", "spool": false}'),
+            -- still running on another instance
+            ($8, 'exporter_start', '{"run": "other", "instance": "other", "spool": true}')
+        """.replace("ENTRY", entry.entry_id),
         started - timedelta(seconds=10),
         started,
         now - timedelta(minutes=20),
@@ -160,6 +163,7 @@ async def test_unclean_shutdown_detection(
         now - timedelta(minutes=10),
         now + timedelta(minutes=10),
         now - timedelta(minutes=15),
+        now - timedelta(minutes=14),
     )
     await migrated.execute(
         "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.x', '1')", crash
@@ -302,20 +306,69 @@ async def test_reload_with_db_down_keeps_the_live_rows(
     assert "unclean_shutdown" not in await _events(migrated)
 
 
+async def _aggregated(pool: asyncpg.Pool, entity_id: str) -> bool:
+    return bool(
+        await pool.fetchval(
+            "SELECT count(*) FROM ha_state_changes_daily WHERE entity_id = $1", entity_id
+        )
+    )
+
+
 async def test_old_snapshot_states_reach_the_aggregates(
-    hass: HomeAssistant, migrated: asyncpg.Pool, entry: MockConfigEntry
+    hass: HomeAssistant,
+    migrated: asyncpg.Pool,
+    entry: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The refresh policies don't look back far enough for a state from days ago."""
+    """Even if the run that wrote them ends before the refresh."""
     old = datetime.now(UTC) - timedelta(days=10)
     hass.states.async_set("sensor.old", "5", timestamp=old.timestamp())
+    with monkeypatch.context() as patched:
+        patched.setattr(writer_module.TimescaleExporter, "refresh_from", lambda *args: None)
+        await _start(hass, entry)
+        await entry.runtime_data.lifecycle._snapshot_task
+        await _unload(hass, entry)
+    assert await migrated.fetchval("SELECT count(*) FROM ha_states WHERE entity_id = 'sensor.old'")
+    assert not await _aggregated(migrated, "sensor.old")
+
     await _start(hass, entry)
-
-    async def aggregated() -> bool:
-        return bool(
-            await migrated.fetchval(
-                "SELECT count(*) FROM ha_states_daily WHERE entity_id = 'sensor.old'"
-            )
-        )
-
-    await _wait_for(aggregated)
+    await _wait_for(lambda: _aggregated(migrated, "sensor.old"))
     await _unload(hass, entry)
+
+
+@pytest.mark.parametrize("retention", [30, 0])
+async def test_snapshot_keeps_aggregates_older_than_the_raw_data(
+    hass: HomeAssistant, migrated: asyncpg.Pool, entry: MockConfigEntry, retention: int
+) -> None:
+    """Refreshing buckets whose raw chunks were dropped would empty them.
+
+    With a retention of 0 now, the raw data was dropped under an earlier setting.
+    """
+    now = datetime.now(UTC)
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, "retention_raw_days": retention}
+    )
+    await migrated.execute(
+        "INSERT INTO ha_states (time, entity_id, state, state_numeric) "
+        "SELECT t, 'sensor.history', '1', 1 "
+        "FROM generate_series($1::timestamptz, $2, INTERVAL '6 hours') t",
+        now - timedelta(days=60),
+        now,
+    )
+    async with migrated.acquire() as conn:
+        await refresh_aggregates(conn, now - timedelta(days=60), now)
+    await migrated.execute("SELECT drop_chunks('ha_states', $1::timestamptz)", now - timedelta(30))
+    count = "SELECT count(*) FROM ha_states_daily WHERE entity_id = 'sensor.history'"
+    before = await migrated.fetchval(count)
+    assert before >= 60
+
+    for entity_id, days in (("sensor.ancient", 50), ("sensor.old", 20)):
+        when = now - timedelta(days=days)
+        hass.states.async_set(entity_id, "5", timestamp=when.timestamp())
+    await _start(hass, entry)
+    await _wait_for(lambda: _aggregated(migrated, "sensor.old"))
+    await _unload(hass, entry)
+    assert await migrated.fetchval(count) >= before
+    assert not await migrated.fetchval(
+        "SELECT count(*) FROM ha_states WHERE entity_id = 'sensor.ancient'"
+    )

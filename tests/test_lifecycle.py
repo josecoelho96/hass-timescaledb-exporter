@@ -27,6 +27,8 @@ from custom_components.timescaledb_exporter import (
 from custom_components.timescaledb_exporter.const import DOMAIN, Origin, WriterState
 from custom_components.timescaledb_exporter.db.sql import (
     LAST_STATE_BETWEEN_SQL,
+    RAW_DROPPED_BEFORE_SQL,
+    SNAPSHOT_NOT_AGGREGATED_SQL,
     UNCLEAN_RUNS_SQL,
 )
 from custom_components.timescaledb_exporter.db.writer import (
@@ -36,15 +38,18 @@ from custom_components.timescaledb_exporter.db.writer import (
     TimescaleExporter,
 )
 from custom_components.timescaledb_exporter.lifecycle import LifecycleTracker
+from custom_components.timescaledb_exporter.listener import state_change_from_state
 from custom_components.timescaledb_exporter.spool import decode_item
 
 CONNECTION = "custom_components.timescaledb_exporter.db.connection"
+SPOOL = "custom_components.timescaledb_exporter.spool.DiskSpool"
 WRITER = "custom_components.timescaledb_exporter.db.writer"
 LAST_EVENT_TIME = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _events(items: list[QueueItem]) -> list[str]:
-    return [item.event for item in items if isinstance(item, LifecycleEvent)]
+    markers = [item for item in items if isinstance(item, LifecycleEvent)]
+    return [m.event for m in sorted(markers, key=lambda m: m.time)]
 
 
 def _spooled(directory: str) -> list[QueueItem]:
@@ -74,11 +79,16 @@ def db_down() -> Iterator[None]:
         yield
 
 
-async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+async def _setup(
+    hass: HomeAssistant, entry: MockConfigEntry, *, wait_for_spool: bool = True
+) -> None:
     if hass.config_entries.async_get_entry(entry.entry_id) is None:
         entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    if wait_for_spool:  # exporter_start is recorded then
+        async with asyncio.timeout(5):
+            await entry.runtime_data.lifecycle.spool_loaded.wait()
 
 
 async def _unload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
@@ -97,10 +107,15 @@ async def test_markers_of_a_full_run(
     await _setup(hass, config_entry)
     queue = config_entry.runtime_data.exporter._queue
     assert _events(list(queue)) == ["exporter_start"]
-    start = queue[0]
+    start = next(i for i in queue if isinstance(i, LifecycleEvent))
     integration = await async_get_integration(hass, DOMAIN)
     run_id = config_entry.runtime_data.lifecycle.run_id
-    assert start.detail == {"run": run_id, "version": str(integration.version), "spool": True}
+    assert start.detail == {
+        "run": run_id,
+        "instance": config_entry.entry_id,
+        "version": str(integration.version),
+        "spool": True,
+    }
     assert start.ha_version == HA_VERSION
 
     hass.set_state(CoreState.running)
@@ -155,7 +170,7 @@ async def test_reload_while_running_records_ha_started_and_snapshots(
     db_down: None,
     isolated_spool_directory: str,
 ) -> None:
-    """The snapshot is taken at setup; with the DB down it's spooled last on unload."""
+    """With the DB down, only live rows are spooled: a snapshot could push them out."""
     hass.states.async_set("sensor.before", "1")
     await _setup(hass, config_entry)
     queue = list(config_entry.runtime_data.exporter._queue)
@@ -167,8 +182,20 @@ async def test_reload_while_running_records_ha_started_and_snapshots(
     rows = [r for r in states if r.entity_id == "sensor.before"]
     assert [(r.state, r.origin, r.is_state_change) for r in rows] == [
         ("2", Origin.LIVE, True),
-        ("1", Origin.SNAPSHOT, None),
     ]
+
+
+async def test_run_with_an_unreadable_spool_is_marked(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db_down: None
+) -> None:
+    """Its stop markers may be lost, so the next run must not check it."""
+    with patch(f"{SPOOL}.load", AsyncMock(side_effect=OSError("denied"))):
+        await _setup(hass, config_entry)
+    queue = config_entry.runtime_data.exporter._queue
+    start = next(i for i in queue if getattr(i, "event", None) == "exporter_start")
+    assert start.detail["spool"] is False
+    assert start.time == config_entry.runtime_data.lifecycle.started_at
+    await _unload(hass, config_entry)
 
 
 async def test_setup_waits_for_the_old_run_before_scanning_the_spool(
@@ -178,7 +205,7 @@ async def test_setup_waits_for_the_old_run_before_scanning_the_spool(
     release = asyncio.Event()
     old_run = hass.async_create_background_task(release.wait(), "old run")
     hass.data[DATA_SHUTDOWN_TASKS] = {config_entry.entry_id: {old_run}}
-    await _setup(hass, config_entry)
+    await _setup(hass, config_entry, wait_for_spool=False)
     lifecycle = config_entry.runtime_data.lifecycle
     await asyncio.sleep(0.05)
     assert not lifecycle.spool_loaded.is_set()
@@ -229,6 +256,7 @@ class FakeSpool:
     pending_records = 0
     enabled = True
     load_failed = False
+    lost_records = False
 
 
 @pytest.fixture
@@ -312,16 +340,87 @@ async def test_snapshot_waits_for_the_spool_and_the_database(
     async with asyncio.timeout(5):
         await tracker._snapshot_task
     assert queued() == 1
-    assert tracker.take_unqueued_snapshot() == []
 
 
-async def test_stop_hands_over_the_rest_of_the_snapshot(
+async def test_snapshot_waits_for_the_live_rows_before_it(
+    hass: HomeAssistant, exporter: TimescaleExporter, tracker: LifecycleTracker
+) -> None:
+    """Connected isn't enough: a later outage could spool the live rows still queued."""
+    hass.states.async_set("sensor.a", "1")
+    state = hass.states.get("sensor.a")
+    exporter.enqueue(state_change_from_state(state, is_state_change=False))
+    tracker.async_start("1.2.3")
+    await asyncio.sleep(0.03)
+    assert not exporter.is_queued(lambda i: i.origin == Origin.SNAPSHOT)
+
+    exporter._queue.clear()  # written
+    later = datetime.now(UTC) + timedelta(seconds=1)
+    exporter.enqueue(StateChange(later, "sensor.b", "1", 1.0, {}, None))  # doesn't hold it up
+    async with asyncio.timeout(5):
+        await tracker._snapshot_task
+    assert exporter.is_queued(lambda i: i.origin == Origin.SNAPSHOT)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_old_snapshot_states(
+    hass: HomeAssistant,
+    exporter: TimescaleExporter,
+    tracker: LifecycleTracker,
+    mock_pool: MagicMock,
+    mock_conn: AsyncMock,
+    missing: bool,
+) -> None:
+    """States from before the raw data are left out; the others reach the aggregates."""
+    now = datetime.now(UTC)
+    ages = {"sensor.dropped": 50, "sensor.old": 20, "sensor.new": 0}
+    for entity_id, days in ages.items():
+        when = now - timedelta(days=days)
+        hass.states.async_set(entity_id, "1", timestamp=when.timestamp())
+    old = hass.states.get("sensor.old").last_updated
+    answers = {
+        RAW_DROPPED_BEFORE_SQL: now - timedelta(days=30),
+        SNAPSHOT_NOT_AGGREGATED_SQL: old if missing else None,
+    }
+    mock_conn.fetch.return_value = []
+    mock_conn.fetchval.side_effect = lambda sql, *args: answers[sql]
+    exporter.refresh_from = MagicMock()
+    tracker.async_start("1.2.3")
+    await tracker.async_on_ready(mock_pool)
+    async with asyncio.timeout(5):
+        while not exporter.is_queued(lambda i: i.entity_id == "sensor.new"):  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    assert not exporter.is_queued(lambda i: i.entity_id == "sensor.dropped")
+    assert exporter.is_queued(lambda i: i.entity_id == "sensor.old")
+    await asyncio.sleep(0.03)
+    exporter.refresh_from.assert_not_called()  # not written yet
+
+    exporter._queue.clear()
+    async with asyncio.timeout(5):
+        await tracker._snapshot_task
+    assert exporter.refresh_from.call_args_list == ([((old,),)] if missing else [])
+    assert mock_conn.fetchval.await_args.args[1:] == (["sensor.old"], [old])
+
+
+async def test_snapshot_respects_the_raw_retention(
+    exporter: TimescaleExporter,
+    tracker: LifecycleTracker,
+    mock_pool: MagicMock,
+    mock_conn: AsyncMock,
+) -> None:
+    mock_conn.fetchval.return_value = None
+    assert await tracker._oldest_kept(mock_pool) is None
+    exporter.retention_raw_days = 30
+    oldest = await tracker._oldest_kept(mock_pool)
+    cutoff = datetime.now(UTC) - timedelta(days=30)
+    assert timedelta() <= oldest - cutoff <= timedelta(days=1)
+
+
+async def test_nothing_is_queued_after_stop(
     hass: HomeAssistant,
     exporter: TimescaleExporter,
     tracker: LifecycleTracker,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nothing is queued once stop() has returned, and nothing is lost."""
     monkeypatch.setattr(lifecycle_module, "SNAPSHOT_CHUNK", 1)
     for i in range(50):
         hass.states.async_set(f"sensor.s{i}", str(i))
@@ -329,12 +428,7 @@ async def test_stop_hands_over_the_rest_of_the_snapshot(
     await tracker.stop()
     size = exporter.queue_size
     await asyncio.sleep(0.01)
-    assert exporter.queue_size == size
-    queued = {i.entity_id for i in exporter._queue if isinstance(i, StateChange)}
-    rest = {i.entity_id for i in tracker.take_unqueued_snapshot()}
-    assert rest
-    assert queued.isdisjoint(rest)
-    assert len(queued | rest) == 50
+    assert exporter.queue_size == size < 50
 
 
 def _run(run: str, last_event: str = "ha_started", **kwargs: Any) -> dict[str, Any]:
@@ -376,7 +470,9 @@ async def test_unclean_shutdowns_are_recorded_once(
     await _check(tracker, mock_pool)
     await _check(tracker, mock_pool)  # READY again, e.g. after a re-migration
 
-    mock_conn.fetch.assert_awaited_once_with(UNCLEAN_RUNS_SQL, tracker.run_id)
+    mock_conn.fetch.assert_awaited_once_with(
+        UNCLEAN_RUNS_SQL, tracker.run_id, tracker._entry.entry_id
+    )
     rows = _unclean(exporter)
     assert [r.detail for r in rows] == [
         {
@@ -438,3 +534,21 @@ async def test_unclean_check_is_retried(
     tracker.async_start("1.2.3")
     await _check(tracker, mock_pool)
     assert len(_unclean(exporter)) == 1
+
+
+async def test_lost_spool_records_make_the_result_unknown(
+    exporter: TimescaleExporter,
+    tracker: LifecycleTracker,
+    spool: FakeSpool,
+    mock_pool: MagicMock,
+    mock_conn: AsyncMock,
+) -> None:
+    """The stop marker may have been in the part that can't be read."""
+    spool.lost_records = True
+    mock_conn.fetch.return_value = [_run("a")]
+    mock_conn.fetchval.return_value = None
+    tracker.async_start("1.2.3")
+    await _check(tracker, mock_pool)
+    assert _unclean(exporter) == []
+    unknown = next(i for i in exporter._queue if i.event == "shutdown_unknown")
+    assert unknown.detail["crashed_run"] == "a"

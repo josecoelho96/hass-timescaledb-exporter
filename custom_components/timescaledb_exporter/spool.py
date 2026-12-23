@@ -221,6 +221,9 @@ class DiskSpool:
         self.corrupt_records = 0
         self.dropped_records = 0
         self.load_failed = False
+        # Complete lines (or whole segments) couldn't be read, so something that
+        # was saved is missing. A line cut short by a crash doesn't count.
+        self.lost_records = False
 
     # ── Properties ──────────────────────────────────────────────────────────
 
@@ -296,6 +299,7 @@ class DiskSpool:
                     size, records = _count_lines(path)
                 except OSError as err:
                     _LOGGER.warning("Can't read spool segment %s: %r", path, err)
+                    self.lost_records = True
                     continue
                 if size == 0:
                     _remove_quietly(path)
@@ -345,7 +349,9 @@ class DiskSpool:
                 total -= len(lines[skipped])
                 skipped += 1
             if skipped:
-                lines = lines[skipped:]
+                markers = [line for line in lines[:skipped] if _is_marker(line)]
+                skipped -= len(markers)
+                lines = markers + lines[skipped + len(markers) :]
                 self._count_dropped(skipped)
                 _LOGGER.warning(
                     "TimescaleDB spool cap (%d MiB) is smaller than one batch; dropped the "
@@ -353,29 +359,50 @@ class DiskSpool:
                     max_bytes // 1048576,
                     skipped,
                 )
-            self._make_room(total, max_bytes)
+            rescued = self._make_room(total, max_bytes)
+            lines = rescued + lines
             try:
-                written = self._write_lines(lines)
+                self._write_lines(lines)
             except OSError as err:
                 _LOGGER.error("Can't write to the TimescaleDB spool (%r)", err)
                 self._active = None  # don't append after a possibly partial line
+                if rescued:
+                    self.lost_records = True
                 return 0
-        return written + skipped + unencodable
+        return len(items)
 
-    def _make_room(self, incoming: int, max_bytes: int) -> None:
-        """Delete the oldest segments until ``incoming`` bytes fit under the cap."""
+    def _make_room(self, incoming: int, max_bytes: int) -> list[bytes]:
+        """Delete the oldest segments until ``incoming`` bytes fit under the cap.
+
+        Returns the lifecycle markers they held, to be written again: there are
+        only a few, and a lost stop marker would look like a crash.
+        """
+        markers: list[bytes] = []
         while self._segments and self.size_bytes + incoming > max_bytes:
             seg = self._segments.pop(0)
             if self._active is seg:
                 self._active = None
+            found = self._read_markers(seg)
+            markers += found
+            dropped = seg.records - len(found)
             _remove_quietly(seg.path)
-            self._count_dropped(seg.records)
+            self._count_dropped(dropped)
             _LOGGER.warning(
                 "TimescaleDB spool is full (%d MiB); deleted the oldest segment and its "
                 "%d state change(s)",
                 max_bytes // 1048576,
-                seg.records,
+                dropped,
             )
+        return markers
+
+    def _read_markers(self, seg: SpoolSegment) -> list[bytes]:
+        try:
+            with open(seg.path, "rb") as f:
+                return [line for line in f if _is_marker(line)]
+        except OSError as err:
+            _LOGGER.warning("Can't read spool segment %s: %r", seg.path, err)
+            self.lost_records = True
+            return []
 
     def _segment_max(self) -> int:
         """Segment size: at most an eighth of the cap, so the cap drops little at a time."""
@@ -430,6 +457,8 @@ class DiskSpool:
                         items.append(decode_item(raw.decode("utf-8")))
                     except (ValueError, KeyError, TypeError) as err:
                         corrupt += 1
+                        if raw.endswith(b"\n"):
+                            self.lost_records = True
                         _LOGGER.debug("Skipping corrupt spool line in %s: %r", seg.name, err)
         except FileNotFoundError:
             return []
@@ -450,6 +479,7 @@ class DiskSpool:
         possible) and kept for inspection; it is never loaded again.
         """
         with self._lock:
+            self.lost_records = True
             if self._active is seg:
                 self._active = None
             if self.contains(seg):
@@ -478,6 +508,18 @@ class DiskSpool:
         """Count records lost to the cap. Lock held."""
         if count > 0:
             self.dropped_records += count
+
+
+def _is_marker(line: bytes) -> bool:
+    """Return True if a spool line is a valid lifecycle marker."""
+    if not line.endswith(b"\n") or b'"k"' not in line[:8]:
+        return False
+    if b'"' + KIND_STATE.encode() + b'"' in line[:12]:
+        return False  # the usual case: no need to parse it
+    try:
+        return isinstance(decode_item(line.decode("utf-8")), LifecycleEvent)
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _count_lines(path: str) -> tuple[int, int]:

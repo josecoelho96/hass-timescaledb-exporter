@@ -939,24 +939,31 @@ async def test_snapshot_rows_do_not_replace_live_metadata(db: FakeDB) -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("origin", "age", "inserted", "refreshed"),
-    [
-        (Origin.SNAPSHOT, timedelta(days=8), 1, True),
-        (Origin.SNAPSHOT, timedelta(days=8), 0, False),  # already captured
-        (Origin.SNAPSHOT, timedelta(hours=1), 1, False),  # the policies cover it
-        (Origin.LIVE, timedelta(days=8), 1, False),
-    ],
-)
-async def test_old_snapshot_rows_refresh_the_aggregates(
-    db: FakeDB, origin: Origin, age: timedelta, inserted: int, refreshed: bool
-) -> None:
-    db.write_handler = lambda ids: inserted
+async def test_outage_still_going_on_at_stop_is_recorded(db: FakeDB) -> None:
+    """The next run can't know when it began, so stop() hands over an open marker."""
     exporter = TimescaleExporter(pool=db.pool)
-    exporter._schedule_refresh = MagicMock()
-    await exporter.start()
-    when = datetime.now(UTC) - age
-    exporter.enqueue(make_sc(time=when, origin=origin))
-    await exporter.flush()
-    await exporter.stop()
-    assert exporter._schedule_refresh.call_args_list == ([((when,),)] if refreshed else [])
+    exporter._set_state(WriterState.DISCONNECTED)
+    since = exporter._outage_since
+    exporter.set_pool(None)
+    [marker] = await exporter.stop()
+    assert marker.event == "db_outage"
+    assert marker.detail == {"from": since.isoformat(), "to": None, "spooled": 0}
+    assert await exporter.stop() == []
+
+
+async def test_refresh_stays_within_the_raw_retention(
+    db: FakeDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refreshing buckets whose raw data was dropped would empty them."""
+    refresh = AsyncMock()
+    monkeypatch.setattr(writer, "refresh_aggregates", refresh)
+    exporter = TimescaleExporter(pool=db.pool, retention_raw_days=30)
+    now = datetime.now(UTC)
+    exporter.refresh_from(now - timedelta(days=50))
+    await exporter._refresh_task
+    begin = refresh.await_args.args[1]
+    assert timedelta() <= begin - (now - timedelta(days=30)) <= timedelta(days=1, seconds=5)
+
+    exporter.refresh_from(now - timedelta(days=5))
+    await exporter._refresh_task
+    assert refresh.await_args.args[1] == now - timedelta(days=5)

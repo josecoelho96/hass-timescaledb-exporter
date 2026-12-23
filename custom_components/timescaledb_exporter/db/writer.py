@@ -44,7 +44,7 @@ from ..const import (
     Origin,
     WriterState,
 )
-from .aggregates import refresh_aggregates
+from .aggregates import oldest_refreshable, refresh_aggregates
 from .serialize import json_dumps, sanitize_text, serialize_attributes
 from .sql import (
     INSERT_DEAD_LETTER_SQL,
@@ -274,6 +274,7 @@ class TimescaleExporter:
         on_undefined_table: Callable[[], None] | None = None,
         spool: DiskSpool | None = None,
         spool_threshold: int | None = None,
+        retention_raw_days: int = 0,
     ) -> None:
         """Initialize the exporter.
 
@@ -281,8 +282,10 @@ class TimescaleExporter:
         missing (WP3's supervisor uses it to re-run migrations). ``spool`` is
         the disk spool (loaded already); while the writer can't write and the
         queue holds ``spool_threshold`` items (default: half of
-        ``max_queue_size``), the oldest items move there.
+        ``max_queue_size``), the oldest items move there. The aggregates are
+        never refreshed further back than ``retention_raw_days`` (0: no limit).
         """
+        self.retention_raw_days = retention_raw_days
         self._pool: asyncpg.Pool | None = None
         self._batch_size = max(1, int(batch_size))
         self._flush_interval = flush_interval
@@ -341,6 +344,10 @@ class TimescaleExporter:
     def queue_size(self) -> int:
         """Return the current queue depth (including the batch being written)."""
         return len(self._queue)
+
+    def is_queued(self, predicate: Callable[[StateChange], bool]) -> bool:
+        """Return True if a state change matching ``predicate`` is still queued."""
+        return any(isinstance(i, StateChange) and predicate(i) for i in self._queue)
 
     @property
     def is_healthy(self) -> bool:
@@ -465,6 +472,10 @@ class TimescaleExporter:
             self._refresh_task = None
 
         leftover = await self.drain(drain_timeout)
+        if self._outage_since is not None:
+            # Nobody will see this outage end: record it with an open end.
+            leftover.append(self._outage_marker(self._outage_since, None))
+            self._outage_since = None
         # Cancelling the flush loop can skip the stats update after a spool
         # operation that already finished in the executor (a replayed segment
         # deleted, for example); bring the stats up to date.
@@ -706,8 +717,6 @@ class TimescaleExporter:
             inserted = len(rows)
         self.stats.total_writes += inserted
         self.stats.total_duplicates += len(rows) - inserted
-        if inserted and self._running:
-            self._refresh_for_old_snapshot(rows)
         _LOGGER.debug("Wrote %d state change(s), %d duplicate(s)", inserted, len(rows) - inserted)
 
     async def _dead_letter(self, row: QueueItem, err: BaseException) -> None:
@@ -819,23 +828,20 @@ class TimescaleExporter:
             self._outage_since = datetime.now(UTC)
             self._outage_spooled_before = self.stats.total_spooled
         elif new_state == WriterState.CONNECTED and self._outage_since is not None:
-            self._record_outage(self._outage_since)
+            self.enqueue(self._outage_marker(self._outage_since, datetime.now(UTC)))
             self._outage_since = None
 
-    def _record_outage(self, since: datetime) -> None:
-        """Queue a db_outage marker for the outage that just ended (WP6)."""
-        now = datetime.now(UTC)
-        self.enqueue(
-            LifecycleEvent(
-                time=now,
-                event=LifecycleEventType.DB_OUTAGE.value,
-                ha_version=HA_VERSION,
-                detail={
-                    "from": since.isoformat(),
-                    "to": now.isoformat(),
-                    "spooled": self.stats.total_spooled - self._outage_spooled_before,
-                },
-            )
+    def _outage_marker(self, since: datetime, until: datetime | None) -> LifecycleEvent:
+        """Return the db_outage marker of an outage (``until`` None: still going on)."""
+        return LifecycleEvent(
+            time=until or datetime.now(UTC),
+            event=LifecycleEventType.DB_OUTAGE.value,
+            ha_version=HA_VERSION,
+            detail={
+                "from": since.isoformat(),
+                "to": until.isoformat() if until else None,
+                "spooled": self.stats.total_spooled - self._outage_spooled_before,
+            },
         )
 
     # ── Disk spool ──────────────────────────────────────────────────────────
@@ -1006,17 +1012,15 @@ class TimescaleExporter:
                     "TimescaleDB spool replayed (%d item(s) in total)", self.stats.total_replayed
                 )
 
+    def refresh_from(self, start: datetime) -> None:
+        """Refresh the aggregates from ``start`` to now, in the background."""
+        self._schedule_refresh(start)
+
     def _schedule_refresh(self, start: datetime) -> None:
         """Refresh the aggregates from ``start`` to now, off the write path."""
         self._merge_refresh(start)
         if self._refresh_task is None or self._refresh_task.done():
             self._refresh_task = asyncio.create_task(self._refresh_loop())
-
-    def _refresh_for_old_snapshot(self, rows: list[StateChange]) -> None:
-        """Refresh the aggregates if a startup snapshot wrote states from days ago (WP6)."""
-        oldest = min((r.time for r in rows if r.origin == Origin.SNAPSHOT), default=None)
-        if oldest is not None and oldest < datetime.now(UTC) - REPLAY_REFRESH_AGE:
-            self._schedule_refresh(oldest)
 
     async def _refresh_loop(self) -> None:
         """Refresh pending windows, retrying with backoff until each succeeds."""
@@ -1027,8 +1031,10 @@ class TimescaleExporter:
             try:
                 if pool is None:
                     raise _NoPoolError
+                oldest = oldest_refreshable(self.retention_raw_days)
+                begin = start if oldest is None else max(start, oldest)
                 async with pool.acquire() as conn:
-                    await refresh_aggregates(conn, start, datetime.now(UTC))
+                    await refresh_aggregates(conn, begin, datetime.now(UTC))
             except asyncio.CancelledError:
                 self._merge_refresh(start)  # kept for a later _schedule_refresh
                 raise

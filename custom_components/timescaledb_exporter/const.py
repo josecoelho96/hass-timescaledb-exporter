@@ -73,7 +73,9 @@ class LifecycleEventType(StrEnum):
     HA_STOP = "ha_stop"  # Home Assistant is stopping
     EXPORTER_STOP = "exporter_stop"  # the entry was unloaded, or the final write ran
     UNCLEAN_SHUTDOWN = "unclean_shutdown"  # the previous run didn't stop cleanly
-    DB_OUTAGE = "db_outage"  # the writer reconnected after being DISCONNECTED
+    # An earlier run has no stop marker, but part of the spool couldn't be read.
+    SHUTDOWN_UNKNOWN = "shutdown_unknown"
+    DB_OUTAGE = "db_outage"  # the writer was DISCONNECTED for a while
 
 
 class SupervisorState(StrEnum):
