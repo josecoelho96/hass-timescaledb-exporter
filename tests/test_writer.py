@@ -865,3 +865,59 @@ async def test_full_queue_drops_items_without_entity_id(db: FakeDB) -> None:
     exporter.enqueue(LifecycleEvent(BASE_TIME, "ha_stop"))
     assert exporter.enqueue(make_sc())
     assert exporter.stats.total_dropped == 1
+
+
+async def test_db_outage_marker_after_reconnecting(db: FakeDB) -> None:
+    """WP6: going from DISCONNECTED back to CONNECTED queues one db_outage marker."""
+    exporter = TimescaleExporter(pool=db.pool)
+    calls = 0
+
+    def handler(ids: list[str]) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            exporter._failing_since -= writer.DISCONNECTED_AFTER + 1
+        if calls == 3:
+            assert exporter.state == WriterState.DISCONNECTED
+            exporter.stats.total_spooled += 7  # spooled during the outage
+        if calls <= 3:
+            raise asyncpg.PostgresConnectionError("down")
+        return len(ids)
+
+    exporter.stats.total_spooled = 5  # from an earlier outage
+    db.write_handler = handler
+    exporter.enqueue(make_sc())
+    before = datetime.now(UTC)
+    await exporter.flush()
+    after = datetime.now(UTC)
+
+    assert len(db.lifecycle) == 1
+    times, events, versions, details = db.lifecycle[0]
+    assert events == ["db_outage"]
+    assert versions[0]
+    detail = json.loads(details[0])
+    assert set(detail) == {"from", "to", "spooled"}
+    assert detail["spooled"] == 7
+    start, end = (datetime.fromisoformat(detail[k]) for k in ("from", "to"))
+    assert before <= start <= end <= after
+    assert times == [end]
+
+    exporter.enqueue(make_sc(seq=1))
+    await exporter.flush()
+    assert len(db.lifecycle) == 1
+
+
+async def test_no_db_outage_marker_for_a_short_failure(db: FakeDB) -> None:
+    failures = [OSError("refused")]
+
+    def handler(ids: list[str]) -> int:
+        if failures:
+            raise failures.pop()
+        return len(ids)
+
+    db.write_handler = handler
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter.enqueue(make_sc())
+    await exporter.flush()
+    assert exporter.stats.total_retries == 1
+    assert db.lifecycle == []

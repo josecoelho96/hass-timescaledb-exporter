@@ -193,6 +193,21 @@ FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[]) AS u(t, e, v,
 ON CONFLICT (time, event) DO NOTHING
 """
 
+# Last marker of the previous run ($1 = this run's exporter_start). db_outage says
+# nothing about how a run ended, and one recorded during the final drain is newer
+# than exporter_stop.
+LAST_LIFECYCLE_BEFORE_SQL = """
+SELECT time, event FROM ha_lifecycle
+WHERE time < $1 AND event <> 'db_outage'
+ORDER BY time DESC LIMIT 1
+"""
+
+# Last state the previous run captured. Snapshot rows are skipped: this run's
+# snapshot can hold states set shortly before its exporter_start.
+LAST_STATE_BETWEEN_SQL = (
+    "SELECT max(time) FROM ha_states WHERE time > $1 AND time < $2 AND origin <> 'snapshot'"
+)
+
 INSERT_RENAMES_SQL = """
 INSERT INTO ha_entity_renames (time, old_entity_id, new_entity_id, unique_id, platform, source)
 SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])

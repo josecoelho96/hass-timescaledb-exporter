@@ -33,12 +33,14 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 from asyncpg.exceptions import _base as asyncpg_base
+from homeassistant.const import __version__ as HA_VERSION
 
 from ..const import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_MAX_QUEUE_SIZE,
     IGNORED_STATES,
+    LifecycleEventType,
     Origin,
     WriterState,
 )
@@ -319,6 +321,9 @@ class TimescaleExporter:
         self._traceback_logged = False
         self._queue_warned = False
         self._drop_warned = False
+        # When the writer entered DISCONNECTED, and total_spooled at that moment.
+        self._outage_since: datetime | None = None
+        self._outage_spooled_before = 0
 
         # entity_id -> (friendly_name, unit, device_class, is_numeric)
         self._metadata_cache: dict[str, tuple[Any, ...]] = {}
@@ -808,6 +813,28 @@ class TimescaleExporter:
         old, self.state = self.state, new_state
         level = logging.DEBUG if old == WriterState.STARTING else logging.WARNING
         _LOGGER.log(level, "TimescaleDB writer state: %s -> %s", old, new_state)
+        if new_state == WriterState.DISCONNECTED and self._outage_since is None:
+            self._outage_since = datetime.now(UTC)
+            self._outage_spooled_before = self.stats.total_spooled
+        elif new_state == WriterState.CONNECTED and self._outage_since is not None:
+            self._record_outage(self._outage_since)
+            self._outage_since = None
+
+    def _record_outage(self, since: datetime) -> None:
+        """Queue a db_outage marker for the outage that just ended (WP6)."""
+        now = datetime.now(UTC)
+        self.enqueue(
+            LifecycleEvent(
+                time=now,
+                event=LifecycleEventType.DB_OUTAGE.value,
+                ha_version=HA_VERSION,
+                detail={
+                    "from": since.isoformat(),
+                    "to": now.isoformat(),
+                    "spooled": self.stats.total_spooled - self._outage_spooled_before,
+                },
+            )
+        )
 
     # ── Disk spool ──────────────────────────────────────────────────────────
 

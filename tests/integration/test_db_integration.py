@@ -29,7 +29,7 @@ from .helpers import migrate, pause_policy_jobs
 pytestmark = pytest.mark.integration
 
 VERSIONS_DIR = Path(manager_module.__file__).parent / "versions"
-LATEST_VERSION = 8
+LATEST_VERSION = 9
 
 
 async def migrate_up_to(pool: asyncpg.Pool, tmp_path: Path, version: int) -> int:
@@ -52,7 +52,7 @@ async def test_migrations_create_schema(db_pool: asyncpg.Pool) -> None:
     """Test that all migrations run successfully and create expected objects."""
     manager = MigrationManager(db_pool)
     count = await migrate(manager)
-    assert count == LATEST_VERSION  # V001 through V008
+    assert count == LATEST_VERSION  # every shipped migration
 
     # Verify the hypertable exists
     async with db_pool.acquire() as conn:
@@ -396,7 +396,7 @@ async def test_v008_upgrade_preserves_legacy_data(db_pool: asyncpg.Pool, tmp_pat
         assert all(n > 0 for n in cagg_rows.values()), cagg_rows
 
     manager = MigrationManager(db_pool)
-    assert await migrate(manager) == 1
+    assert await migrate(manager) == LATEST_VERSION - 7
     assert await manager.get_current_version() == LATEST_VERSION
 
     async with db_pool.acquire() as conn:
@@ -465,7 +465,7 @@ async def test_v008_applies_when_a_legacy_cagg_was_dropped(
             await conn.execute(f"DROP MATERIALIZED VIEW {view}")
 
     manager = MigrationManager(db_pool)
-    assert await migrate(manager) == 1
+    assert await migrate(manager) == LATEST_VERSION - 7
     assert await manager.get_current_version() == LATEST_VERSION
 
     async with db_pool.acquire() as conn:
@@ -483,7 +483,7 @@ async def test_v008_applies_when_a_legacy_cagg_was_dropped(
 
 
 async def test_v008_fresh_install_schema(db_pool: asyncpg.Pool) -> None:
-    """V001-V008 apply on an empty database and create the v2 objects (§1.3 #2)."""
+    """All migrations apply on an empty database and create the v2 objects (§1.3 #2)."""
     manager = MigrationManager(db_pool)
     assert await migrate(manager) == LATEST_VERSION
 

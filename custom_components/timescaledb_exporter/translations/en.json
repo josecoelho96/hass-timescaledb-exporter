@@ -60,7 +60,8 @@
           "retention_raw_days": "Keep raw data for (days, 0 = forever)",
           "retention_hourly_days": "Keep hourly aggregates for (days, 0 = forever)",
           "retention_daily_days": "Keep daily aggregates for (days, 0 = forever)",
-          "spool_max_mb": "Disk spool size limit (MiB, 0 = disabled)"
+          "spool_max_mb": "Disk spool size limit (MiB, 0 = disabled)",
+          "ignore_startup_unavailable": "Ignore entities that first appear as unavailable or unknown while Home Assistant starts"
         }
       }
     }
