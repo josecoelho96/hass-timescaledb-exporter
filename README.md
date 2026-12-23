@@ -18,7 +18,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
   - **Retention policies** — automatically drop old raw data while preserving aggregated summaries
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
 - **Entity metadata tracking** — domain, friendly name, unit, device class
-- **Configurable exclusions** — exclude entities by glob pattern or entire domains
+- **Configurable exclusions** — don't record the states of entities matching a glob pattern, or of entire domains
 - **Diagnostic sensors** — 8 individual entities (status, total writes/errors/retries/dropped, queue size, queue high watermark, last flush) with proper `state_class` for HA long-term statistics
 - **UI-based configuration** — full Config Flow + Options Flow, no YAML needed
 - **Diagnostics** — connection status, queue depth, write stats, database size, compression ratios
@@ -80,6 +80,8 @@ After setup, click **Configure** on the integration to adjust:
 | Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever) |
 | Keep hourly aggregates (days) | 730 | Retention for hourly summaries |
 | Keep daily aggregates (days) | 0 | Retention for daily summaries (0 = forever) |
+
+Exclusions apply to state changes only: renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
 
 ## Database Schema
 
@@ -165,7 +167,9 @@ ORDER BY bucket;
 
 Use the aggregate's bucket size as the interval: `'5 minutes'` for `ha_states_5min`, and `'24 hours'` (not `'1 day'`, which varies with daylight saving time) for `ha_states_daily`. For the `ha_state_changes_*` aggregates, group by `bucket, state` and use `SUM(state_change_count)`. If another entity took over an id, the bucket in which that happened can include data of both; query `ha_states` for exact values.
 
-Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity.
+Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity, even if another entity uses the old id now.
+
+Renames made before upgrading to v0.2.0 aren't known, so those histories aren't linked. To link one, add a row to `ha_entity_renames` with the time of the rename, both ids and `source = 'manual'`.
 
 ## Grafana Dashboard
 

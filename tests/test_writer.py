@@ -23,6 +23,7 @@ from custom_components.timescaledb_exporter.db.serialize import (
     serialize_attributes,
 )
 from custom_components.timescaledb_exporter.db.sql import (
+    DELETE_DUPLICATE_DIFF_RENAMES_SQL,
     INSERT_DEAD_LETTER_SQL,
     INSERT_LIFECYCLE_SQL,
     INSERT_RENAMES_SQL,
@@ -99,6 +100,8 @@ class FakeDB:
         if sql == INSERT_LIFECYCLE_SQL:
             self.lifecycle.append(args)
             return f"INSERT 0 {len(args[0])}"
+        if sql == DELETE_DUPLICATE_DIFF_RENAMES_SQL:
+            return "DELETE 0"
         if sql == INSERT_RENAMES_SQL:
             if self.rename_error:
                 raise self.rename_error

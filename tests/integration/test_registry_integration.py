@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -156,6 +157,40 @@ async def test_aggregates_across_a_rename(migrated: asyncpg.Pool) -> None:
         (at(0), round((4 * 10 + 2 * 20) / 6, 2)),
         (at(1), 20),
     ]
+
+
+async def test_a_late_rename_replaces_the_one_the_diff_recorded(migrated: asyncpg.Pool) -> None:
+    """The rename was in a spool that couldn't be read when the diff ran."""
+    diffed = replace(rename(5, "a", "b"), source="registry_diff")
+    await write(migrated, state(0, "a", 1), state(2, "b", 2), diffed)
+    await write(migrated, rename(1, "a", "b"))
+    rows = await migrated.fetch("SELECT time, source FROM ha_entity_renames")
+    assert [tuple(r) for r in rows] == [(at(1), "event")]
+    assert await values(migrated, "b") == [1, 2]
+
+    # Not if the entity was renamed in between: then both happened
+    await write(migrated, rename(6, "b", "a"), replace(diffed, time=at(7)))
+    await write(migrated, rename(1.5, "a", "b"))
+    assert await migrated.fetchval("SELECT count(*) FROM ha_entity_renames") == 4
+
+
+async def test_manual_rename_links_histories(migrated: asyncpg.Pool) -> None:
+    """As the README describes for renames from before the upgrade."""
+    await write(migrated, state(0, "a", 1), state(2, "b", 2))
+    await migrated.execute(
+        "INSERT INTO ha_entity_renames (time, old_entity_id, new_entity_id, source) "
+        "VALUES ($1, 'sensor.a', 'sensor.b', 'manual')",
+        at(1),
+    )
+    assert await values(migrated, "b") == [1, 2]
+
+
+async def test_history_functions_allow_parallel_plans(migrated: asyncpg.Pool) -> None:
+    rows = await migrated.fetch(
+        "SELECT proparallel::text FROM pg_proc "
+        "WHERE proname IN ('ha_entity_id_history', 'ha_current_entity_id')"
+    )
+    assert [r["proparallel"] for r in rows] == ["s", "s"]
 
 
 async def test_history_resolves_a_cycle(migrated: asyncpg.Pool) -> None:
@@ -445,3 +480,50 @@ async def test_seen_dates_start_with_the_first_state(runs: Runs) -> None:
     assert first is not None and first == last
     await runs.value("a", 2)
     assert (await runs.pool.fetchrow(seen))["first_seen"] == first
+
+
+async def test_registry_diff_follows_renames_with_wrong_times(runs: Runs) -> None:
+    """a -> b -> c, but the clock was wrong during the first: c is still the last id."""
+    runs.create("uid", "c")
+    await write(runs.pool, rename(5, "a", "b"), rename(1, "b", "c"))
+    runs.start()
+    await runs.ready()
+    assert await runs.recorded() == [("b", "c"), ("a", "b")]
+
+
+async def test_rename_and_new_unique_id_at_once(runs: Runs) -> None:
+    """renamed_to is restored though the stored row has the old unique id."""
+    runs.create("1", "a")
+    runs.start()
+    await runs.ready()
+    stale = runs.sync._registry_rows(None)
+    runs.entities.async_update_entity("sensor.a", new_entity_id="sensor.b", new_unique_id="2")
+    await runs.hass.async_block_till_done()
+    await runs.exporter.flush()
+    with patch.object(runs.sync, "_registry_rows", return_value=stale):
+        await runs.sync._sync_pending()
+    assert (await renamed_to(runs.pool))["sensor.a"] == "sensor.b"
+
+
+async def test_unregistered_entity_takes_over_an_id(runs: Runs) -> None:
+    """It doesn't keep the platform, area and so on of the id's previous owner."""
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    await runs.value("a", 1)
+    await runs.rename("a", "b")
+    await runs.exporter.flush()
+    runs.hass.states.async_set("sensor.a", "2")
+    await runs.sync._sync_all()
+    row = await runs.pool.fetchrow("SELECT * FROM ha_entity_metadata WHERE entity_id = 'sensor.a'")
+    assert (row["unique_id"], row["platform"], row["labels"], row["renamed_to"]) == (None,) * 4
+    assert row["last_seen"] is not None
+
+
+async def test_very_long_unique_id(runs: Runs) -> None:
+    """Longer than an index entry can be."""
+    unique_id = "".join(chr(0x4E00 + (i * 7919) % 20000) for i in range(5000))
+    runs.create(unique_id, "a")
+    runs.start()
+    await runs.ready()
+    assert await runs.pool.fetchval("SELECT unique_id FROM ha_entity_metadata") == unique_id

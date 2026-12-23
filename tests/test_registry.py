@@ -9,7 +9,8 @@ import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
@@ -21,6 +22,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.timescaledb_exporter import registry as registry_module
 from custom_components.timescaledb_exporter.const import DOMAIN
 from custom_components.timescaledb_exporter.db.sql import (
+    CLEAR_REGISTRY_METADATA_SQL,
     LAST_RUN_END_SQL,
     LAST_STATE_BETWEEN_SQL,
     MARK_MISSING_REMOVED_SQL,
@@ -47,6 +49,7 @@ class FakeDB:
         self.on_fetch: Any = None
         self.last_run: dict[str, datetime | None] = {"last_event": LAST_STOP, "last_rename": None}
         self.last_state: datetime | None = None
+        self.cleared: list[list[str]] = []
         self.missing_checked: list[set[tuple[str, ...]]] = []  # registry keys sent
 
         conn = MagicMock()
@@ -84,6 +87,9 @@ class FakeDB:
             self.removed += args[0]
             return "UPDATE 1"
         if sql == RESTORE_RENAMED_TO_SQL:
+            return "UPDATE 0"
+        if sql == CLEAR_REGISTRY_METADATA_SQL:
+            self.cleared.append(args[0])
             return "UPDATE 0"
         if sql == MARK_MISSING_REMOVED_SQL:
             self.missing_checked.append(set(zip(*args[:3], strict=True)))
@@ -133,7 +139,7 @@ def renames(exporter: TimescaleExporter) -> list[EntityRename]:
 def restart(sync: RegistrySync, db: FakeDB) -> None:
     """Make the registry changes so far count as made before this run."""
     sync._pool = db.pool
-    sync._at_start = sync._registry_ids()
+    sync._take_snapshot()
     sync._own_renames = []
     sync._exporter._queue.clear()
 
@@ -240,6 +246,71 @@ async def test_registry_diff_waits_for_unwritten_renames(
     await wait_for(lambda: db.synced)
     assert db.calls[:2] == ["diff", "sync"]
     assert renames(exporter) == []
+
+
+async def test_registry_diff_waits_for_spooled_renames(
+    sync: RegistrySync, exporter: TimescaleExporter, db: FakeDB
+) -> None:
+    exporter._spool = MagicMock(pending_records=1)
+    await sync.async_on_ready(db.pool)
+    await asyncio.sleep(0.03)
+    assert db.calls == []
+    exporter._spool.pending_records = 0
+    await wait_for(lambda: "diff" in db.calls)
+    exporter._spool = None
+
+
+async def test_registry_diff_when_unique_ids_move(
+    hass: HomeAssistant, sync: RegistrySync, exporter: TimescaleExporter, db: FakeDB
+) -> None:
+    """An integration gave a a new unique id, and a's old one to b. Neither was renamed."""
+    entities = er.async_get(hass)
+    entities.async_get_or_create("sensor", "test", "1", suggested_object_id="a")
+    db.store("sensor.a", "test", "1")
+    entities.async_update_entity("sensor.a", new_unique_id="2")
+    entities.async_get_or_create("sensor", "test", "1", suggested_object_id="b")
+    restart(sync, db)
+    await sync.async_detect_offline_renames()
+    assert renames(exporter) == []
+
+
+async def test_live_renames_stay_in_order_when_the_clock_goes_back(
+    sync: RegistrySync, exporter: TimescaleExporter
+) -> None:
+    for hours, old, new in ((2, "a", "b"), (1, "b", "c")):
+        event = MagicMock(
+            data={
+                "action": "update",
+                "entity_id": f"sensor.{new}",
+                "old_entity_id": f"sensor.{old}",
+                "changes": {"entity_id": f"sensor.{old}"},
+            },
+            time_fired=LAST_STOP + timedelta(hours=hours),
+        )
+        sync._entity_updated(event)
+    first, second = renames(exporter)
+    assert (second.old, second.new) == ("sensor.b", "sensor.c")
+    assert second.time == first.time + timedelta(microseconds=1)
+
+
+async def test_sync_after_startup_clears_unregistered_entities(
+    hass: HomeAssistant, entry: MockConfigEntry, exporter: TimescaleExporter, db: FakeDB
+) -> None:
+    """States set up during startup can come after the first full sync."""
+    hass.set_state(CoreState.starting)
+    sync = RegistrySync(hass, entry, exporter, debounce=0.02, rename_poll=0.01)
+    unsub = sync.async_setup_listeners()
+    await sync.async_on_ready(db.pool)
+    await wait_for(lambda: db.calls)
+    await asyncio.sleep(0.05)
+    assert db.cleared == []
+    hass.states.async_set("sensor.yaml", "1")
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await wait_for(lambda: db.cleared)
+    assert db.cleared == [["sensor.yaml"]]
+    unsub()
+    await sync.stop()
 
 
 async def test_registry_diff_waits_for_the_spool_scan(

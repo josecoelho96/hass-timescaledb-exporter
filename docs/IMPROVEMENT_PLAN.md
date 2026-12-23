@@ -763,7 +763,6 @@ ALTER TABLE ha_entity_metadata
 ALTER TABLE ha_entity_metadata            -- NULL until a state is exported
     ALTER COLUMN first_seen DROP DEFAULT,
     ALTER COLUMN last_seen DROP DEFAULT;
-CREATE INDEX ix_ha_entity_metadata_unique ON ha_entity_metadata (platform, unique_id);
 ```
 
 **Query-time resolution functions** (also in V010):
@@ -775,7 +774,7 @@ CREATE INDEX ix_ha_entity_metadata_unique ON ha_entity_metadata (platform, uniqu
 -- renamed away from it: a new entity may have taken it since.
 CREATE OR REPLACE FUNCTION ha_entity_id_history(p_entity_id TEXT)
 RETURNS TABLE (entity_id TEXT, valid_from TIMESTAMPTZ, valid_to TIMESTAMPTZ)
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
 WITH RECURSIVE hist(entity_id, valid_from, valid_to, depth) AS (
     SELECT p_entity_id,
            COALESCE(GREATEST(
@@ -806,7 +805,7 @@ $$;
 
 -- The current entity_id for a (possibly old) entity_id, following renames forward in time.
 CREATE OR REPLACE FUNCTION ha_current_entity_id(p_entity_id TEXT)
-RETURNS TEXT LANGUAGE sql STABLE AS $$
+RETURNS TEXT LANGUAGE sql STABLE PARALLEL SAFE AS $$
 WITH RECURSIVE fwd(entity_id, at, depth) AS (
     SELECT p_entity_id, '-infinity'::timestamptz, 0
     UNION ALL
@@ -865,13 +864,13 @@ ORDER BY bucket;
 
 A supervisor ready callback. The diff runs on the first READY of a run; later on, the listeners see every rename.
 1. When the listeners are registered, remember the `entity_id` of each registry entry, by `(domain, platform, unique_id)`. Entries that share a key (unique ids `123` and `"123"`) are left out.
-2. At READY, once the renames of earlier runs are written, load from the DB the `entity_id` each entry had when the previous run ended. That's its row in `ha_entity_metadata`, unless `ha_entity_renames` shows it was renamed away from there: then it's the `new_entity_id` of its latest rename. Ignore the renames of this run.
-3. Where the two differ, record an `EntityRename(old=db_entity_id, new=entity_id_at_start, source="registry_diff")`. All get the same time: just after the last thing earlier runs recorded (the last `ha_lifecycle` event, state or rename). The time is approximate, because the real rename happened while the exporter wasn't running, but the startup snapshot can have rows of the new id from before this run started. Document that.
+2. At READY, once the renames of earlier runs are written, load from the DB the `entity_id` each entry had when the previous run ended. That's its row in `ha_entity_metadata`, unless `ha_entity_renames` shows it was renamed away from there: then it's the `new_entity_id` of its last rename. Ignore the renames of this run.
+3. Where the two differ, and the entry still at `db_entity_id` doesn't have the stored unique id as its `previous_unique_id` (then its integration changed the unique id), record an `EntityRename(old=db_entity_id, new=entity_id_at_start, source="registry_diff")`. All get the same time: just after the last thing earlier runs recorded (the last `ha_lifecycle` event, state or rename). The time is approximate, because the real rename happened while the exporter wasn't running, but the startup snapshot can have rows of the new id from before this run started. Document that.
 4. Then run the full metadata sync (7.4) for all registry entries.
 
 ### 7.4 Metadata enrichment
 
-- `async_sync_registry_metadata(entity_ids | None)`: for each registry entry, derive `unique_id`, `platform`, `device_id`, `area_id` (the entity's area, or else the device's effective area, which a child device can inherit from its parent), `area_name` (via `ar.async_get(hass)`) and `labels` (sorted list). Upsert with one `unnest` statement: `INSERT ... ON CONFLICT (entity_id) DO UPDATE SET` only these columns, leaving the state-derived columns alone. New rows need `domain`: derive it from the entity_id.
+- `async_sync_registry_metadata(entity_ids | None)`: for each registry entry, derive `unique_id`, `platform`, `device_id`, `area_id` (the entity's area, or else the device's effective area, which a child device can inherit from its parent), `area_name` (via `ar.async_get(hass)`) and `labels` (sorted list). Upsert with one `unnest` statement: `INSERT ... ON CONFLICT (entity_id) DO UPDATE SET` only these columns, leaving the state-derived columns alone. Clear the registry columns of ids now used by an entity without a registry entry. New rows need `domain`: derive it from the entity_id.
 - Also listen to `dr.EVENT_DEVICE_REGISTRY_UPDATED` (when the area changes) and `ar.EVENT_AREA_REGISTRY_UPDATED` (when an area is renamed), and refresh the affected entities. Debounce: coalesce triggers within 5 seconds into one sync.
 - These are best-effort direct writes when READY, not queue items. The full sync on every READY covers anything missed: it also sets `removed_at` on stored rows whose `(domain, platform, unique_id)` is no longer in the registry. This assumes one database per Home Assistant instance.
 

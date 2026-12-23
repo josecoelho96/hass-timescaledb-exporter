@@ -305,6 +305,23 @@ WHERE m.entity_id = l.entity_id
   )
 """
 
+# The offline rename diff can record a rename that was still in a spool nobody could
+# read. If that one is written after all, it replaces the diff's, whose time is only
+# approximate. $1-$5: time, old id, new id, unique id and platform of the event renames.
+DELETE_DUPLICATE_DIFF_RENAMES_SQL = """
+DELETE FROM ha_entity_renames AS d
+USING unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[])
+      AS e(time, old, new, unique_id, platform)
+WHERE d.source = 'registry_diff' AND d.time > e.time
+  AND (d.old_entity_id, d.new_entity_id, d.unique_id, d.platform)
+      = (e.old, e.new, e.unique_id, e.platform)
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_entity_renames AS r
+      WHERE (r.unique_id, r.platform) = (e.unique_id, e.platform)
+        AND r.time > e.time AND r.time < d.time
+  )
+"""
+
 # ── Entity registry sync (WP7, registry.py) ─────────────────────────────────
 
 # The entity_id each registry entry had when the previous run ended. The renames of
@@ -313,7 +330,8 @@ WHERE m.entity_id = l.entity_id
 # The stored row of an entity says where it was, unless the rename log says it was
 # renamed away from there: after a rename, the new id's row gets its unique_id only
 # with the next sync, and may hold that of the id's previous owner until then. In
-# that case the entity's latest rename counts.
+# that case the entity's last rename counts: the one to an id it wasn't renamed away
+# from again, or else the latest. The times alone can mislead if the clock was wrong.
 SELECT_REGISTRY_IDS_SQL = """
 WITH earlier AS (
     SELECT r.id, r.time, r.old_entity_id, r.new_entity_id, r.platform, r.unique_id,
@@ -325,11 +343,19 @@ WITH earlier AS (
     )
 ),
 latest AS (
-    SELECT DISTINCT ON (domain, platform, unique_id)
-           new_entity_id AS entity_id, domain, platform, unique_id
-    FROM earlier
-    WHERE unique_id IS NOT NULL
-    ORDER BY domain, platform, unique_id, time DESC, id DESC
+    SELECT DISTINCT ON (r.domain, r.platform, r.unique_id)
+           r.new_entity_id AS entity_id, r.domain, r.platform, r.unique_id
+    FROM earlier AS r
+    LEFT JOIN (
+        SELECT platform, unique_id, old_entity_id, count(*) AS n
+        FROM earlier GROUP BY platform, unique_id, old_entity_id
+    ) AS away ON (away.platform, away.unique_id, away.old_entity_id)
+                 = (r.platform, r.unique_id, r.new_entity_id)
+    WHERE r.unique_id IS NOT NULL
+    ORDER BY r.domain, r.platform, r.unique_id,
+             count(*) OVER (PARTITION BY r.platform, r.unique_id, r.new_entity_id)
+                 > COALESCE(away.n, 0) DESC,
+             r.time DESC, r.id DESC
 ),
 stored AS (
     SELECT m.entity_id, m.domain, m.platform, m.unique_id
@@ -423,7 +449,8 @@ WHERE m.unique_id IS NOT NULL AND m.renamed_to IS NULL AND m.removed_at IS NULL
 
 # Set renamed_to where it's missing: a sync can clear it if its rows were built just
 # before the rename, and a rename can be written before the old id has a row.
-# $1: the entity_ids in the registry now.
+# $1: the entity_ids in use now. $2 and $3: entity_id and previous unique id of the
+# entries that had another one, since both can change at once.
 RESTORE_RENAMED_TO_SQL = """
 UPDATE ha_entity_metadata AS m
 SET renamed_to = l.renamed_to
@@ -440,8 +467,19 @@ FROM (
 WHERE m.entity_id = l.entity_id AND l.renamed_to IS NOT NULL
   AND m.renamed_to IS NULL AND m.removed_at IS NULL
   AND (m.unique_id IS NULL OR l.unique_id IS NULL
-       OR (m.platform, m.unique_id) IS NOT DISTINCT FROM (l.platform, l.unique_id))
+       OR (m.platform, m.unique_id) IS NOT DISTINCT FROM (l.platform, l.unique_id)
+       OR (l.renamed_to, m.unique_id) IN (SELECT * FROM unnest($2::text[], $3::text[])))
   AND m.entity_id <> ALL($1::text[])
+"""
+
+# An entity without a registry entry took over the id ($1) of one that had one.
+CLEAR_REGISTRY_METADATA_SQL = """
+UPDATE ha_entity_metadata
+SET unique_id = NULL, platform = NULL, device_id = NULL, area_id = NULL,
+    area_name = NULL, labels = NULL, renamed_to = NULL, removed_at = NULL
+WHERE entity_id = ANY($1::text[])
+  AND num_nonnulls(unique_id, platform, device_id, area_id, area_name, labels,
+                   renamed_to, removed_at) > 0
 """
 
 # ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────

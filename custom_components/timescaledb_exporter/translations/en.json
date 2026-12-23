@@ -50,7 +50,7 @@
     "step": {
       "init": {
         "title": "TimescaleDB Exporter Options",
-        "description": "Configure export behavior, exclusions, and data retention policies. Set retention days to 0 to keep data forever.",
+        "description": "Configure export behavior, exclusions, and data retention policies. Exclusions apply to state changes only: renames and registry data (unique id, area, labels) are stored for every entity. Set retention days to 0 to keep data forever.",
         "data": {
           "batch_size": "Batch size (records per write)",
           "flush_interval": "Flush interval (seconds)",

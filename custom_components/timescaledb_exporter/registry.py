@@ -35,10 +35,12 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from .db.serialize import json_dumps, sanitize_text
 from .db.sql import (
+    CLEAR_REGISTRY_METADATA_SQL,
     LAST_RUN_END_SQL,
     LAST_STATE_BETWEEN_SQL,
     MARK_MISSING_REMOVED_SQL,
@@ -97,7 +99,9 @@ class RegistrySync:
         self._diffed = False
         self._started: datetime | None = None
         self._at_start: dict[tuple[str | None, ...], str] = {}
+        self._previous_at_start: set[tuple[str, tuple[str | None, ...]]] = set()
         self._own_renames: list[EntityRename] = []
+        self._last_rename: datetime | None = None
 
     # ── Lifecycle ───────────────────────────────────────────────────────────
 
@@ -109,12 +113,13 @@ class RegistrySync:
         renames are the ones made before this.
         """
         self._started = dt_util.utcnow()
-        self._at_start = self._registry_ids()
+        self._take_snapshot()
         bus = self._hass.bus
         unsubs = [
             bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._entity_updated),
             bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._device_updated),
             bus.async_listen(ar.EVENT_AREA_REGISTRY_UPDATED, self._area_updated),
+            async_at_started(self._hass, self._ha_started),
         ]
 
         @callback
@@ -179,6 +184,11 @@ class RegistrySync:
                     _LOGGER.info("Synced the entity registry after %d failed attempt(s)", attempt)
                 return
 
+    @callback
+    def _ha_started(self, _hass: HomeAssistant) -> None:
+        """Sync once more: now the entities without a registry entry exist too."""
+        self._changed.set()
+
     # ── Registry events ─────────────────────────────────────────────────────
 
     @callback
@@ -198,10 +208,15 @@ class RegistrySync:
         old_entity_id: str | None = data.get("old_entity_id")
         if old_entity_id is not None and old_entity_id != entity_id:
             entry = er.async_get(self._hass).async_get(entity_id)
+            # Not the time now: Home Assistant's own listener may already have
+            # written the new id's first state.
+            when = event.time_fired
+            if self._last_rename is not None and when <= self._last_rename:
+                # The clock was set back. Out of order, renames can't be followed.
+                when = self._last_rename + timedelta(microseconds=1)
+            self._last_rename = when
             rename = EntityRename(
-                # Not the time now: Home Assistant's own listener may already have
-                # written the new id's first state.
-                time=event.time_fired,
+                time=when,
                 old=old_entity_id,
                 new=entity_id,
                 unique_id=_unique_id(entry) if entry else None,
@@ -260,6 +275,15 @@ class RegistrySync:
 
     # ── Offline renames ─────────────────────────────────────────────────────
 
+    def _take_snapshot(self) -> None:
+        """Remember the registry entries, for the offline rename diff."""
+        self._at_start = self._registry_ids()
+        self._previous_at_start = {
+            (e.entity_id, _key(e.entity_id, sanitize_text(e.platform), previous))
+            for e in er.async_get(self._hass).entities.values()
+            if (previous := _previous_unique_id(e)) is not None
+        }
+
     def _registry_ids(self) -> dict[tuple[str | None, ...], str]:
         """Return the entity_id of each registry entry, by _key.
 
@@ -291,7 +315,10 @@ class RegistrySync:
         renamed = []
         for row in rows:
             old = row["entity_id"]
-            new = self._at_start.get(_key(old, row["platform"], row["unique_id"]))
+            key = _key(old, row["platform"], row["unique_id"])
+            new = self._at_start.get(key)
+            if (old, key) in self._previous_at_start:
+                continue  # still there: its integration gave it a new unique id
             if new is not None and new != old:
                 renamed.append((old, new, row))
         when = await self._previous_run_end() if renamed else None
@@ -311,6 +338,7 @@ class RegistrySync:
             )
         self._diffed = True
         self._at_start = {}
+        self._previous_at_start = set()
         self._own_renames = []
 
     def _own_rename_columns(self) -> tuple[list[datetime], list[str], list[str]]:
@@ -373,25 +401,40 @@ class RegistrySync:
 
     async def async_sync_registry_metadata(self, entity_ids: set[str] | None) -> None:
         """Upsert the registry columns of ``entity_ids`` (None: every entry)."""
-        if self._pool is None or (entity_ids is not None and not entity_ids):
+        if self._pool is None:
             return
         async with self._pool.acquire() as conn:
             # Read the registry only now: an entry read before waiting for a
             # connection could have been renamed meanwhile.
             rows = self._registry_rows(entity_ids)
-            if not rows:
-                return
-            await conn.execute(
-                UPSERT_REGISTRY_METADATA_SQL,
-                *(list(column) for column in zip(*rows, strict=True)),
-                timeout=STATEMENT_TIMEOUT,
-            )
+            if rows:
+                await conn.execute(
+                    UPSERT_REGISTRY_METADATA_SQL,
+                    *(list(column) for column in zip(*rows, strict=True)),
+                    timeout=STATEMENT_TIMEOUT,
+                )
             # A rename written since the rows were read had its renamed_to cleared.
+            entries = er.async_get(self._hass).entities
+            in_use = {*entries, *self._hass.states.async_entity_ids()}
+            previous = [(e.entity_id, _previous_unique_id(e)) for e in entries.values()]
+            previous = [(entity_id, unique_id) for entity_id, unique_id in previous if unique_id]
             await conn.execute(
                 RESTORE_RENAMED_TO_SQL,
-                list(er.async_get(self._hass).entities),
+                list(in_use),
+                [entity_id for entity_id, _ in previous],
+                [unique_id for _, unique_id in previous],
                 timeout=STATEMENT_TIMEOUT,
             )
+            entries = er.async_get(self._hass).entities
+            unregistered = [
+                entity_id
+                for entity_id in self._hass.states.async_entity_ids()
+                if entity_id not in entries
+            ]
+            if unregistered:
+                await conn.execute(
+                    CLEAR_REGISTRY_METADATA_SQL, unregistered, timeout=STATEMENT_TIMEOUT
+                )
         _LOGGER.debug("Synced registry metadata of %d entities", len(rows))
 
     def _registry_rows(self, entity_ids: set[str] | None) -> list[tuple[str | None, ...]]:
@@ -469,6 +512,12 @@ def _key(entity_id: str, platform: str | None, unique_id: str | None) -> tuple[s
 def _unique_id(entry: er.RegistryEntry) -> str | None:
     """Return the unique id as text (a few integrations still use other types)."""
     return sanitize_text(str(entry.unique_id))
+
+
+def _previous_unique_id(entry: er.RegistryEntry) -> str | None:
+    """Return the unique id the entry had before its last change of it, if any."""
+    previous = entry.previous_unique_id
+    return None if previous is None else sanitize_text(str(previous))
 
 
 def _area_id(

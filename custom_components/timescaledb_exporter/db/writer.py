@@ -47,6 +47,7 @@ from ..const import (
 from .aggregates import oldest_refreshable, refresh_aggregates
 from .serialize import json_dumps, sanitize_text, serialize_attributes
 from .sql import (
+    DELETE_DUPLICATE_DIFF_RENAMES_SQL,
     INSERT_DEAD_LETTER_SQL,
     INSERT_LIFECYCLE_SQL,
     INSERT_RENAMES_SQL,
@@ -684,6 +685,16 @@ class TimescaleExporter:
                 [sanitize_text(r.source) for r in rows],
                 timeout=STATEMENT_TIMEOUT,
             )
+            if events := [r for r in rows if r.source == "event"]:
+                await conn.execute(
+                    DELETE_DUPLICATE_DIFF_RENAMES_SQL,
+                    [r.time for r in events],
+                    [sanitize_text(r.old) for r in events],
+                    [sanitize_text(r.new) for r in events],
+                    [sanitize_text(r.unique_id) for r in events],
+                    [sanitize_text(r.platform) for r in events],
+                    timeout=STATEMENT_TIMEOUT,
+                )
 
     async def _write_states(self, rows: list[StateChange]) -> None:
         """Run WRITE_STATES_SQL for ``rows`` (one round-trip)."""

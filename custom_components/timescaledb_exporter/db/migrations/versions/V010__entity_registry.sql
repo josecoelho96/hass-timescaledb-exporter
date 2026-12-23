@@ -14,7 +14,7 @@ CREATE TABLE ha_entity_renames (
     unique_id      TEXT,
     platform       TEXT,
     -- 'event': recorded when it happened. 'registry_diff': made while the exporter
-    -- wasn't running and detected on the next connection, so time is approximate.
+    -- wasn't running and detected on the next connection, so time is approximate. 'manual': added by a user.
     source         TEXT        NOT NULL,
     CONSTRAINT ha_entity_renames_key UNIQUE (time, old_entity_id, new_entity_id)
 );
@@ -37,7 +37,7 @@ ALTER TABLE ha_entity_metadata
 ALTER TABLE ha_entity_metadata
     ALTER COLUMN first_seen DROP DEFAULT,
     ALTER COLUMN last_seen DROP DEFAULT;
-CREATE INDEX ix_ha_entity_metadata_unique ON ha_entity_metadata (platform, unique_id);
+-- No index on unique_id: the table is small, and a unique id can be too long for one.
 
 -- ── Query-time resolution ───────────────────────────────────────────────────
 
@@ -47,7 +47,7 @@ CREATE INDEX ix_ha_entity_metadata_unique ON ha_entity_metadata (platform, uniqu
 -- renamed away from it: a new entity may have taken it since.
 CREATE OR REPLACE FUNCTION ha_entity_id_history(p_entity_id TEXT)
 RETURNS TABLE (entity_id TEXT, valid_from TIMESTAMPTZ, valid_to TIMESTAMPTZ)
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE PARALLEL SAFE AS $$
 WITH RECURSIVE hist(entity_id, valid_from, valid_to, depth) AS (
     SELECT p_entity_id,
            COALESCE(GREATEST(
@@ -78,7 +78,7 @@ $$;
 
 -- The current entity_id for a (possibly old) entity_id, following renames forward in time.
 CREATE OR REPLACE FUNCTION ha_current_entity_id(p_entity_id TEXT)
-RETURNS TEXT LANGUAGE sql STABLE AS $$
+RETURNS TEXT LANGUAGE sql STABLE PARALLEL SAFE AS $$
 WITH RECURSIVE fwd(entity_id, at, depth) AS (
     SELECT p_entity_id, '-infinity'::timestamptz, 0
     UNION ALL

@@ -25,6 +25,7 @@ from custom_components.timescaledb_exporter.db.aggregates import (
 )
 from custom_components.timescaledb_exporter.db.sql import (
     CAGG_REFRESH_ORDER,
+    DELETE_DUPLICATE_DIFF_RENAMES_SQL,
     INSERT_DEAD_LETTER_SQL,
     INSERT_LIFECYCLE_SQL,
     INSERT_RENAMES_SQL,
@@ -886,6 +887,8 @@ async def test_mixed_segment_is_replayed_without_refresh_for_old_markers(tmp_pat
     execute = db.conn.execute.side_effect
 
     async def _execute(sql: str, *args: Any, **kwargs: Any) -> str:
+        if sql == DELETE_DUPLICATE_DIFF_RENAMES_SQL:
+            return "DELETE 0"
         if sql in (INSERT_LIFECYCLE_SQL, INSERT_RENAMES_SQL):
             calls.append(sql)
             return "INSERT 0 1"
