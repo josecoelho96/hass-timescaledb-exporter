@@ -531,3 +531,34 @@ WHERE ctid IN (
 PRUNE_DEAD_LETTER_SQL = (
     "DELETE FROM ha_dead_letter WHERE logged_at < NOW() - make_interval(days => $1)"
 )
+
+# ── Diagnostics (WP8, diagnostics.py) ───────────────────────────────────────
+
+DIAG_SCHEMA_VERSION_SQL = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+DIAG_DATABASE_SIZE_SQL = "SELECT pg_database_size(current_database())"
+DIAG_TRACKED_ENTITIES_SQL = "SELECT COUNT(*) FROM ha_entity_metadata WHERE last_seen IS NOT NULL"
+DIAG_DEAD_LETTERS_SQL = "SELECT COUNT(*) FROM ha_dead_letter"
+DIAG_RENAMES_SQL = "SELECT COUNT(*) FROM ha_entity_renames"
+DIAG_HYPERTABLES_SQL = """
+SELECT hypertable_name, num_chunks, compression_enabled
+FROM timescaledb_information.hypertables
+WHERE hypertable_schema = 'public'
+ORDER BY hypertable_name
+"""
+DIAG_COMPRESSION_SQL = """
+SELECT h.hypertable_name,
+       s.number_compressed_chunks AS compressed_chunks,
+       s.before_compression_total_bytes AS before_bytes,
+       s.after_compression_total_bytes AS after_bytes
+FROM timescaledb_information.hypertables h
+CROSS JOIN LATERAL hypertable_compression_stats(
+    format('%I.%I', h.hypertable_schema, h.hypertable_name)::regclass) s
+WHERE h.hypertable_schema = 'public' AND h.compression_enabled
+ORDER BY h.hypertable_name
+"""
+DIAG_LIFECYCLE_SQL = """
+SELECT time, event, ha_version, detail
+FROM ha_lifecycle
+ORDER BY time DESC
+LIMIT 5
+"""

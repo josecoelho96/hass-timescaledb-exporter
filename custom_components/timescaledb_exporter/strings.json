@@ -71,9 +71,26 @@
       "status": {
         "name": "Status",
         "state": {
+          "starting": "Starting",
+          "migrating": "Migrating",
           "ok": "OK",
-          "error": "Error",
-          "disconnected": "Disconnected"
+          "retrying": "Retrying",
+          "disconnected": "Disconnected",
+          "auth_failed": "Authentication failed",
+          "error": "Error"
+        },
+        "state_attributes": {
+          "backfill_phase": {
+            "name": "Backfill phase",
+            "state": {
+              "copy": "Copying",
+              "refresh": "Refreshing aggregates",
+              "done": "Done"
+            }
+          },
+          "spool_pending": {
+            "name": "Spooled items pending"
+          }
         }
       },
       "total_writes": {
@@ -96,10 +113,39 @@
       },
       "last_flush_at": {
         "name": "Last flush"
+      },
+      "total_duplicates": {
+        "name": "Total duplicates"
+      },
+      "total_dead_lettered": {
+        "name": "Total dead-lettered"
+      },
+      "total_spooled": {
+        "name": "Total spooled"
+      },
+      "total_replayed": {
+        "name": "Total replayed"
+      },
+      "spool_pending": {
+        "name": "Spool pending"
+      },
+      "spool_size": {
+        "name": "Spool size"
+      },
+      "backfill_progress": {
+        "name": "Backfill progress"
       }
     }
   },
   "issues": {
+    "db_unreachable": {
+      "title": "TimescaleDB is unreachable",
+      "description": "The exporter hasn't been able to write to database {database} at {host}:{port} for at least 5 minutes. It keeps retrying, and state changes are queued meanwhile. Once the queue is half full they move to the disk spool, if it is enabled; if the outage outlasts both, the oldest state changes are lost.\n\nCheck that the database server is running and that Home Assistant can reach it. The Home Assistant log has the last error."
+    },
+    "spool_near_full": {
+      "title": "The TimescaleDB disk spool is almost full",
+      "description": "State changes waiting to be written to TimescaleDB take up at least 80 % of the disk spool's size limit ({max_mb} MiB). When it is full, the oldest state changes are deleted.\n\nRestore the connection to the database, or raise the disk spool size limit in the integration's options."
+    },
     "legacy_data_ready_to_drop": {
       "title": "Legacy TimescaleDB data can be dropped",
       "description": "The legacy state history (`ha_states_legacy` and its `*_legacy` continuous aggregates) has been copied into the new schema, and the aggregates have been rebuilt. The legacy data still takes disk space. To free it, call the `timescaledb_exporter.drop_legacy_data` action. If the legacy aggregates hold history older than the copied data (it was older than the raw data retention), the action refuses unless you set `include_aggregates: true` to accept losing it."

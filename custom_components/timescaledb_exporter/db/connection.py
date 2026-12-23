@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
@@ -158,6 +159,7 @@ class ConnectionSupervisor:
         self._entry = entry
         self._exporter = exporter
         self.state = SupervisorState.CONNECTING
+        self._connecting_since = time.monotonic()
         self.pool: asyncpg.Pool | None = None
         self._remigrate = asyncio.Event()
         self._ready = asyncio.Event()
@@ -206,6 +208,13 @@ class ConnectionSupervisor:
         if self.state == SupervisorState.READY and not self._remigrate.is_set():
             _LOGGER.warning("A TimescaleDB table is missing; re-running migrations")
             self._remigrate.set()
+
+    @property
+    def connecting_for(self) -> float | None:
+        """Return for how many seconds it has been CONNECTING, or None if it isn't."""
+        if self.state != SupervisorState.CONNECTING:
+            return None
+        return time.monotonic() - self._connecting_since
 
     async def wait_ready(self) -> asyncpg.Pool:
         """Wait until the supervisor is READY and return the pool."""
@@ -355,6 +364,8 @@ class ConnectionSupervisor:
         if new_state == self.state:
             return
         old, self.state = self.state, new_state
+        if new_state == SupervisorState.CONNECTING:
+            self._connecting_since = time.monotonic()
         _LOGGER.debug("TimescaleDB supervisor state: %s -> %s", old, new_state)
         if old == SupervisorState.AUTH_FAILED:
             _LOGGER.warning("TimescaleDB accepted the credentials again")

@@ -41,7 +41,9 @@ MAX_BATCH_SIZE = 5000
 MIN_SPOOL_MAX_MB = 0
 MAX_SPOOL_MAX_MB = 10240
 
-# Repairs issue ids (WP5)
+# Repairs issue ids (WP5, WP8)
+ISSUE_DB_UNREACHABLE = "db_unreachable"
+ISSUE_SPOOL_NEAR_FULL = "spool_near_full"
 ISSUE_LEGACY_DATA_READY_TO_DROP = "legacy_data_ready_to_drop"
 ISSUE_BACKFILL_FAILED = "backfill_failed"
 
@@ -94,6 +96,18 @@ class WriterState(StrEnum):
     CONNECTED = "connected"  # last write succeeded
     RETRYING = "retrying"  # writes failing, for less than 60 s
     DISCONNECTED = "disconnected"  # writes failing for 60 s or more
+
+
+class ExporterStatus(StrEnum):
+    """State of the status sensor, from the supervisor and writer states (WP8)."""
+
+    STARTING = "starting"  # connecting for the first time
+    MIGRATING = "migrating"  # running migrations and applying policies
+    OK = "ok"
+    RETRYING = "retrying"  # writes failing, for less than 60 s
+    DISCONNECTED = "disconnected"  # connecting or writing has failed for 60 s or more
+    AUTH_FAILED = "auth_failed"  # credentials rejected; waiting for reauth
+    ERROR = "error"  # rows were dead-lettered since the last poll
 
 
 class BackfillPhase(StrEnum):

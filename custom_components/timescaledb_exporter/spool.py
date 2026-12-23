@@ -238,6 +238,11 @@ class DiskSpool:
         return sum(seg.records for seg in self._segments)
 
     @property
+    def segment_count(self) -> int:
+        """Return the number of segments on disk."""
+        return len(self._segments)
+
+    @property
     def size_bytes(self) -> int:
         """Return the total size of the segments on disk."""
         return sum(seg.size for seg in self._segments)

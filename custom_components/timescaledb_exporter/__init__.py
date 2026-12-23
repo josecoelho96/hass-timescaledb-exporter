@@ -39,6 +39,7 @@ from .db import TimescaleExporter
 from .db.backfill import LegacyBackfill, LegacyDropRefused, drop_legacy_data
 from .db.connection import ConnectionSupervisor
 from .db.housekeeping import Housekeeping
+from .issues import IssueMonitor
 from .lifecycle import LifecycleTracker
 from .listener import async_setup_listener
 from .registry import RegistrySync
@@ -270,7 +271,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     )
     supervisor.start()
 
-    # 5. Forward the sensor platform.
+    # 5. Raise and clear the Repairs issues about the connection and the spool (WP8).
+    issues = IssueMonitor(hass, entry, exporter, supervisor, spool)
+    issues.async_start()
+    entry.async_on_unload(issues.async_stop)
+
+    # 6. Forward the sensor platform.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     _LOGGER.info("TimescaleDB Exporter started; connecting to the database in the background")

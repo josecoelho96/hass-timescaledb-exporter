@@ -19,9 +19,10 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
 - **Entity metadata tracking** — domain, friendly name, unit, device class
 - **Configurable exclusions** — don't record the states of entities matching a glob pattern, or of entire domains
-- **Diagnostic sensors** — 8 individual entities (status, total writes/errors/retries/dropped, queue size, queue high watermark, last flush) with proper `state_class` for HA long-term statistics
+- **Diagnostic sensors** — 15 individual entities (status, total writes/errors/retries/dropped/duplicates/dead-lettered/spooled/replayed, queue size, queue high watermark, last flush, spool pending, spool size, backfill progress) with proper `state_class` for HA long-term statistics
+- **Repairs issues** — when the database has been unreachable for 5 minutes, the disk spool is almost full, or the copy of the legacy data needs attention
 - **UI-based configuration** — full Config Flow + Options Flow, no YAML needed
-- **Diagnostics** — connection status, queue depth, write stats, database size, compression ratios
+- **Diagnostics** — connection status, queue and spool depth, write stats, backfill progress, recent restarts and outages, database size, compression ratios
 
 ## Requirements
 
@@ -179,13 +180,15 @@ A pre-built Grafana dashboard is included in `grafana/dashboard.json`.
 
 - **Database Size** — total database size on disk
 - **Tracked Entities** — count of unique entities that had a state exported
-- **Compression Ratio** — storage savings from compression
-- **Total State Changes (24h)** — event count over the last day
-- **Entity State History** — raw numeric state values for a selected entity
-- **Hourly Aggregates** — avg/min/max from continuous aggregates
+- **Compression Ratio** — storage savings from compression of `ha_states`
+- **Total State Changes (24h)** — state changes over the last day, without attribute-only updates
+- **Entity State History** — raw numeric state values for a selected entity, across renames
+- **Hourly Aggregates** — avg/min/max from continuous aggregates, across renames
 - **State Change Rate** — events per hour bar chart
 - **Top 20 Entities by Activity** — busiest entities in the last 24h
 - **Chunk Overview** — TimescaleDB chunk status and compression
+
+Restarts, crashes and database outages (from `ha_lifecycle`) show as annotations on the time series panels.
 
 ### Setup
 
@@ -286,8 +289,9 @@ hass-timescaledb-exporter/
 │       ├── config_flow.py           # UI config + options flow
 │       ├── const.py                 # Constants and defaults
 │       ├── diagnostics.py           # Debug diagnostics
+│       ├── issues.py                # Repairs issues (connection, spool)
 │       ├── listener.py              # EVENT_STATE_CHANGED handler
-│       ├── sensor.py                # Diagnostic sensor entities (8 sensors)
+│       ├── sensor.py                # Diagnostic sensor entities (15 sensors)
 │       ├── manifest.json            # Integration metadata
 │       ├── strings.json             # Translation strings
 │       ├── translations/en.json     # English translations
