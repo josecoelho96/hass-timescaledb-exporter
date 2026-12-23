@@ -21,6 +21,9 @@ dev = [
     "pytest-asyncio>=0.23",
     # 0.13.210 tests Home Assistant 2025.2.0, the minimum version supported.
     "pytest-homeassistant-custom-component>=0.13.210,<0.14",
+    # Only a dependency of Home Assistant, which doesn't cap it. The test helper
+    # patches habluetooth.util.recover_adapter, which 10.0 removed.
+    "habluetooth<10",
     "pytest-cov>=4.1",
     "pytest-timeout>=2.2",
     "testcontainers[postgres]>=4.15",
