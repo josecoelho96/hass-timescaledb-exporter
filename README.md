@@ -133,7 +133,17 @@ WHERE entity_id = 'sensor.temperature_living_room'
   AND bucket < NOW()
 GROUP BY hour
 ORDER BY hour;
+
+-- History of an entity across renames (use its current entity_id)
+SELECT s.time, s.state_numeric
+FROM ha_entity_id_history('sensor.living_room_temperature') h
+JOIN ha_states s
+  ON s.entity_id = h.entity_id AND s.time >= h.valid_from AND s.time < h.valid_to
+WHERE s.time > NOW() - INTERVAL '30 days'
+ORDER BY s.time;
 ```
+
+The last query works against `ha_states_hourly` and the other aggregates too, using `bucket` instead of `time`. Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database and gets that time (`source = 'registry_diff'`), so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity.
 
 ## Grafana Dashboard
 

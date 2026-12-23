@@ -265,10 +265,86 @@ WHERE s.origin = 'snapshot'
             AND d.state IS NOT DISTINCT FROM s.state))
 """
 
+# Insert the renames and bring ha_entity_metadata.renamed_to in line with them, in
+# one atomic statement. Only rows actually inserted update the metadata, so a
+# batch or spool segment written twice changes nothing the second time. For each
+# entity_id the latest rename wins: away from it sets renamed_to, onto it clears
+# it (a -> b -> a). An id that already belongs to another registry entry (reused
+# while the rename was waiting to be written) is left alone.
 INSERT_RENAMES_SQL = """
-INSERT INTO ha_entity_renames (time, old_entity_id, new_entity_id, unique_id, platform, source)
-SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-ON CONFLICT (time, old_entity_id, new_entity_id) DO NOTHING
+WITH ins AS (
+    INSERT INTO ha_entity_renames
+        (time, old_entity_id, new_entity_id, unique_id, platform, source)
+    SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[],
+                         $4::text[], $5::text[], $6::text[])
+    ON CONFLICT (time, old_entity_id, new_entity_id) DO NOTHING
+    RETURNING time, old_entity_id, new_entity_id, unique_id, platform
+),
+latest AS (
+    SELECT DISTINCT ON (entity_id) entity_id, time, renamed_to, unique_id, platform
+    FROM (
+        SELECT old_entity_id AS entity_id, time, new_entity_id AS renamed_to, unique_id, platform
+        FROM ins
+        UNION ALL
+        SELECT new_entity_id, time, NULL, unique_id, platform FROM ins
+    ) AS touched
+    ORDER BY entity_id, time DESC, renamed_to NULLS FIRST
+)
+UPDATE ha_entity_metadata AS m
+SET renamed_to = l.renamed_to
+FROM latest AS l
+WHERE m.entity_id = l.entity_id
+  AND m.renamed_to IS DISTINCT FROM l.renamed_to
+  AND (l.renamed_to IS NULL OR m.unique_id IS NULL OR l.unique_id IS NULL
+       OR (m.platform, m.unique_id) IS NOT DISTINCT FROM (l.platform, l.unique_id))
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_entity_renames AS r
+      WHERE (r.old_entity_id = m.entity_id OR r.new_entity_id = m.entity_id)
+        AND r.time > l.time
+  )
+"""
+
+# ── Entity registry sync (WP7, registry.py) ─────────────────────────────────
+
+SELECT_REGISTRY_IDS_SQL = """
+SELECT entity_id, platform, unique_id
+FROM ha_entity_metadata
+WHERE unique_id IS NOT NULL AND renamed_to IS NULL AND removed_at IS NULL
+"""
+
+# Only the registry columns: the state-derived ones belong to UPSERT_METADATA_SQL.
+# Every row sent is in the registry now, so renamed_to and removed_at are cleared
+# (EXCLUDED has them NULL). Labels arrive as JSON text because unnest() flattens
+# nested arrays. Unchanged rows aren't rewritten.
+UPSERT_REGISTRY_METADATA_SQL = """
+INSERT INTO ha_entity_metadata AS m
+    (entity_id, domain, unique_id, platform, device_id, area_id, area_name, labels)
+SELECT t.entity_id, t.domain, t.unique_id, t.platform, t.device_id, t.area_id, t.area_name,
+       ARRAY(SELECT jsonb_array_elements_text(t.labels_json::jsonb))
+FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
+            $5::text[], $6::text[], $7::text[], $8::text[])
+     AS t(entity_id, domain, unique_id, platform, device_id, area_id, area_name, labels_json)
+ON CONFLICT (entity_id) DO UPDATE SET
+    unique_id  = EXCLUDED.unique_id,
+    platform   = EXCLUDED.platform,
+    device_id  = EXCLUDED.device_id,
+    area_id    = EXCLUDED.area_id,
+    area_name  = EXCLUDED.area_name,
+    labels     = EXCLUDED.labels,
+    renamed_to = EXCLUDED.renamed_to,
+    removed_at = EXCLUDED.removed_at
+WHERE (m.unique_id, m.platform, m.device_id, m.area_id, m.area_name, m.labels,
+       m.renamed_to, m.removed_at)
+      IS DISTINCT FROM
+      (EXCLUDED.unique_id, EXCLUDED.platform, EXCLUDED.device_id, EXCLUDED.area_id,
+       EXCLUDED.area_name, EXCLUDED.labels, EXCLUDED.renamed_to, EXCLUDED.removed_at)
+"""
+
+MARK_REMOVED_SQL = """
+UPDATE ha_entity_metadata AS m
+SET removed_at = t.removed_at
+FROM unnest($1::text[], $2::timestamptz[]) AS t(entity_id, removed_at)
+WHERE m.entity_id = t.entity_id
 """
 
 # ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────

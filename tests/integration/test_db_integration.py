@@ -29,7 +29,8 @@ from .helpers import migrate, pause_policy_jobs
 pytestmark = pytest.mark.integration
 
 VERSIONS_DIR = Path(manager_module.__file__).parent / "versions"
-LATEST_VERSION = 9
+VERSIONS = sorted(int(f.stem.split("__", 1)[0][1:]) for f in VERSIONS_DIR.glob("V*.sql"))
+LATEST_VERSION = VERSIONS[-1]
 
 
 async def migrate_up_to(pool: asyncpg.Pool, tmp_path: Path, version: int) -> int:
@@ -52,7 +53,7 @@ async def test_migrations_create_schema(db_pool: asyncpg.Pool) -> None:
     """Test that all migrations run successfully and create expected objects."""
     manager = MigrationManager(db_pool)
     count = await migrate(manager)
-    assert count == LATEST_VERSION  # every shipped migration
+    assert count == len(VERSIONS)  # every shipped migration
 
     # Verify the hypertable exists
     async with db_pool.acquire() as conn:
@@ -77,7 +78,7 @@ async def test_migrations_idempotent(db_pool: asyncpg.Pool) -> None:
     count1 = await migrate(manager)
     count2 = await migrate(manager)
 
-    assert count1 == LATEST_VERSION
+    assert count1 == len(VERSIONS)
     assert count2 == 0  # All already applied
 
 
@@ -90,7 +91,7 @@ async def test_schema_version_tracking(db_pool: asyncpg.Pool) -> None:
     assert version == LATEST_VERSION
 
     applied = await manager.get_applied_versions()
-    assert set(applied.keys()) == set(range(1, LATEST_VERSION + 1))
+    assert set(applied.keys()) == set(VERSIONS)
 
 
 async def test_write_single_state(db_pool: asyncpg.Pool) -> None:
@@ -396,7 +397,7 @@ async def test_v008_upgrade_preserves_legacy_data(db_pool: asyncpg.Pool, tmp_pat
         assert all(n > 0 for n in cagg_rows.values()), cagg_rows
 
     manager = MigrationManager(db_pool)
-    assert await migrate(manager) == LATEST_VERSION - 7
+    assert await migrate(manager) == len(VERSIONS) - 7  # V008 onwards
     assert await manager.get_current_version() == LATEST_VERSION
 
     async with db_pool.acquire() as conn:
@@ -465,7 +466,7 @@ async def test_v008_applies_when_a_legacy_cagg_was_dropped(
             await conn.execute(f"DROP MATERIALIZED VIEW {view}")
 
     manager = MigrationManager(db_pool)
-    assert await migrate(manager) == LATEST_VERSION - 7
+    assert await migrate(manager) == len(VERSIONS) - 7  # V008 onwards
     assert await manager.get_current_version() == LATEST_VERSION
 
     async with db_pool.acquire() as conn:
@@ -485,7 +486,7 @@ async def test_v008_applies_when_a_legacy_cagg_was_dropped(
 async def test_v008_fresh_install_schema(db_pool: asyncpg.Pool) -> None:
     """All migrations apply on an empty database and create the v2 objects (§1.3 #2)."""
     manager = MigrationManager(db_pool)
-    assert await migrate(manager) == LATEST_VERSION
+    assert await migrate(manager) == len(VERSIONS)
 
     async with db_pool.acquire() as conn:
         columns = {

@@ -651,8 +651,15 @@ class TimescaleExporter:
                 timeout=STATEMENT_TIMEOUT,
             )
 
+    @property
+    def has_unwritten_renames(self) -> bool:
+        """Return True if a rename may still be waiting in the queue or the spool."""
+        if self._spool is not None and self._spool.pending_records > 0:
+            return True  # the spool doesn't tell item types apart
+        return any(isinstance(item, EntityRename) for item in self._queue)
+
     async def _write_renames(self, rows: list[EntityRename]) -> None:
-        """Insert entity renames into ha_entity_renames (WP7)."""
+        """Insert entity renames and mark the old ids as renamed (WP7)."""
         pool = self._pool
         if pool is None:
             raise _NoPoolError

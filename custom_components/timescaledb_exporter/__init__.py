@@ -41,6 +41,7 @@ from .db.connection import ConnectionSupervisor
 from .db.housekeeping import Housekeeping
 from .lifecycle import LifecycleTracker
 from .listener import async_setup_listener
+from .registry import RegistrySync
 from .spool import DiskSpool, spool_directory
 
 _LOGGER = logging.getLogger(__name__)
@@ -178,6 +179,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     supervisor.add_ready_callback(housekeeping.async_on_ready)
     lifecycle = LifecycleTracker(hass, entry, exporter, spool)
     supervisor.add_ready_callback(lifecycle.async_on_ready)
+    # WP7: entity renames and registry metadata.
+    registry = RegistrySync(hass, entry, exporter)
+    supervisor.add_ready_callback(registry.async_on_ready)
     await exporter.start()
     entry.runtime_data = TimescaleExporterRuntimeData(
         exporter=exporter,
@@ -205,6 +209,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         await backfill.stop()
         await housekeeping.stop()
         await supervisor.stop()
+        await registry.stop()  # after the supervisor, whose READY (re)starts it
         lifecycle.async_record_stop()
         leftover = await exporter.stop()
         if leftover:
@@ -251,13 +256,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
 
     integration = await async_get_integration(hass, DOMAIN)
     entry.async_on_unload(async_setup_listener(hass, exporter, _ignore_initial_unavailable))
+    entry.async_on_unload(registry.async_setup_listeners())
     lifecycle.async_start(str(integration.version))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     # 4. Load the spool and connect, migrate and apply policies, in the
     #    background: setup doesn't wait for the disk or the database.
     earlier_shutdowns = set(shutdown_tasks.get(entry.entry_id, ()))
-    entry.async_create_background_task(
+    registry.spool_load = entry.async_create_background_task(
         hass,
         _async_load_spool(spool, lifecycle, earlier_shutdowns),
         "timescaledb_exporter spool load",

@@ -118,9 +118,12 @@ async def clean_db(dsn: str) -> None:
             "ha_backfill_progress",
             "ha_lifecycle",
             "ha_entity_metadata",
+            "ha_entity_renames",
             "schema_migrations",
         ):
             await conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+        for function in ("ha_entity_id_history(text)", "ha_current_entity_id(text)"):
+            await conn.execute(f"DROP FUNCTION IF EXISTS {function} CASCADE")
     finally:
         await conn.close()
 
