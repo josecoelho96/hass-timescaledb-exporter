@@ -116,6 +116,7 @@ async def clean_db(dsn: str) -> None:
             "ha_state_attributes",
             "ha_dead_letter",
             "ha_backfill_progress",
+            "ha_lifecycle",
             "ha_entity_metadata",
             "schema_migrations",
         ):

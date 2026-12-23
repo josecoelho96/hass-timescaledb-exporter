@@ -144,3 +144,30 @@ async def test_is_state_change(hass: HomeAssistant, mock_exporter: MagicMock) ->
     assert all(c.args[0].origin == "live" for c in mock_exporter.enqueue.call_args_list)
 
     unsub()
+
+
+@pytest.mark.parametrize("state", ["unavailable", "unknown"])
+async def test_startup_noise_filter(
+    hass: HomeAssistant, mock_exporter: MagicMock, state: str
+) -> None:
+    """While the filter is on, only a first unavailable/unknown state is dropped."""
+    starting = True
+    unsub = async_setup_listener(hass, mock_exporter, lambda: starting)
+
+    hass.states.async_set("sensor.a", state)  # first state: dropped
+    hass.states.async_set("sensor.b", "1")
+    hass.states.async_set("sensor.b", state)  # not the first state: kept
+    hass.states.async_set("sensor.a", "2")
+    await hass.async_block_till_done()
+    starting = False
+    hass.states.async_set("sensor.c", state)  # Home Assistant has started: kept
+    await hass.async_block_till_done()
+
+    captured = [(c.args[0].entity_id, c.args[0].state) for c in mock_exporter.enqueue.mock_calls]
+    assert captured == [
+        ("sensor.b", "1"),
+        ("sensor.b", state),
+        ("sensor.a", "2"),
+        ("sensor.c", state),
+    ]
+    unsub()

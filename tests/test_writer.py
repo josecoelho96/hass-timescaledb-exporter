@@ -24,10 +24,14 @@ from custom_components.timescaledb_exporter.db.serialize import (
 )
 from custom_components.timescaledb_exporter.db.sql import (
     INSERT_DEAD_LETTER_SQL,
+    INSERT_LIFECYCLE_SQL,
+    INSERT_RENAMES_SQL,
     UPSERT_METADATA_SQL,
     WRITE_STATES_SQL,
 )
 from custom_components.timescaledb_exporter.db.writer import (
+    EntityRename,
+    LifecycleEvent,
     StateChange,
     TimescaleExporter,
     backoff_delay,
@@ -71,6 +75,9 @@ class FakeDB:
         self.writes: list[tuple[Any, ...]] = []
         self.dead_letters: list[tuple[Any, ...]] = []
         self.metadata: list[tuple[Any, ...]] = []
+        self.lifecycle: list[tuple[Any, ...]] = []
+        self.renames: list[tuple[Any, ...]] = []
+        self.rename_error: Exception | None = None
         self.write_handler: Callable[[list[str]], int] = len
         self.metadata_error: Exception | None = None
 
@@ -89,6 +96,14 @@ class FakeDB:
         if sql == INSERT_DEAD_LETTER_SQL:
             self.dead_letters.append(args)
             return "INSERT 0 1"
+        if sql == INSERT_LIFECYCLE_SQL:
+            self.lifecycle.append(args)
+            return f"INSERT 0 {len(args[0])}"
+        if sql == INSERT_RENAMES_SQL:
+            if self.rename_error:
+                raise self.rename_error
+            self.renames.append(args)
+            return f"INSERT 0 {len(args[0])}"
         if sql == UPSERT_METADATA_SQL:
             if self.metadata_error:
                 raise self.metadata_error
@@ -813,3 +828,142 @@ class TestMetadata:
         await exporter.flush()
         assert exporter.stats.total_dead_lettered == 1
         assert db.metadata == []
+
+
+# ── Lifecycle and rename items (shared by WP6 and WP7) ───────────────────────
+
+
+async def test_mixed_batch_uses_one_statement_per_type(db: FakeDB) -> None:
+    exporter = TimescaleExporter(db.pool)
+    exporter.enqueue(make_sc())
+    exporter.enqueue(LifecycleEvent(BASE_TIME, "ha_stop", "2026.12.1", {"n": 1}))
+    exporter.enqueue(EntityRename(BASE_TIME, "sensor.a", "sensor.b", "uid", "mqtt", "event"))
+    await exporter.flush()
+
+    assert db.written_entity_ids == ["sensor.temperature"]
+    assert db.lifecycle == [([BASE_TIME], ["ha_stop"], ["2026.12.1"], ['{"n":1}'])]
+    assert db.renames == [([BASE_TIME], ["sensor.a"], ["sensor.b"], ["uid"], ["mqtt"], ["event"])]
+    assert exporter.queue_size == 0
+    assert exporter.stats.total_writes == 1  # rows of ha_states only
+    assert len(db.metadata) == 1
+
+
+async def test_bad_rename_is_dead_lettered_alone(db: FakeDB) -> None:
+    db.rename_error = asyncpg.DataError("bad")
+    exporter = TimescaleExporter(db.pool)
+    exporter.enqueue(EntityRename(BASE_TIME, "sensor.a", "sensor.b", None, None, "event"))
+    exporter.enqueue(make_sc())
+    await exporter.flush()
+
+    assert db.written_entity_ids == ["sensor.temperature"]
+    assert [args[0] for args in db.dead_letters] == ["sensor.a"]
+    assert json.loads(db.dead_letters[0][2])["new"] == "sensor.b"
+
+
+async def test_full_queue_drops_items_without_entity_id(db: FakeDB) -> None:
+    exporter = TimescaleExporter(None, max_queue_size=1)
+    exporter.enqueue(LifecycleEvent(BASE_TIME, "ha_stop"))
+    assert exporter.enqueue(make_sc())
+    assert exporter.stats.total_dropped == 1
+
+
+async def test_db_outage_marker_after_reconnecting(db: FakeDB) -> None:
+    """WP6: going from DISCONNECTED back to CONNECTED queues one db_outage marker."""
+    exporter = TimescaleExporter(pool=db.pool)
+    calls = 0
+
+    def handler(ids: list[str]) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            exporter._failing_since -= writer.DISCONNECTED_AFTER + 1
+        if calls == 3:
+            assert exporter.state == WriterState.DISCONNECTED
+            exporter.stats.total_spooled += 7  # spooled during the outage
+        if calls <= 3:
+            raise asyncpg.PostgresConnectionError("down")
+        return len(ids)
+
+    exporter.stats.total_spooled = 5  # from an earlier outage
+    db.write_handler = handler
+    exporter.enqueue(make_sc())
+    before = datetime.now(UTC)
+    await exporter.flush()
+    after = datetime.now(UTC)
+
+    assert len(db.lifecycle) == 1
+    times, events, versions, details = db.lifecycle[0]
+    assert events == ["db_outage"]
+    assert versions[0]
+    detail = json.loads(details[0])
+    assert set(detail) == {"from", "to", "spooled"}
+    assert detail["spooled"] == 7
+    start, end = (datetime.fromisoformat(detail[k]) for k in ("from", "to"))
+    assert before <= start <= end <= after
+    assert times == [end]
+
+    exporter.enqueue(make_sc(seq=1))
+    await exporter.flush()
+    assert len(db.lifecycle) == 1
+
+
+async def test_no_db_outage_marker_for_a_short_failure(db: FakeDB) -> None:
+    failures = [OSError("refused")]
+
+    def handler(ids: list[str]) -> int:
+        if failures:
+            raise failures.pop()
+        return len(ids)
+
+    db.write_handler = handler
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter.enqueue(make_sc())
+    await exporter.flush()
+    assert exporter.stats.total_retries == 1
+    assert db.lifecycle == []
+
+
+async def test_snapshot_rows_do_not_replace_live_metadata(db: FakeDB) -> None:
+    """A startup snapshot is written late: its attributes may be out of date."""
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter.enqueue(make_sc("sensor.a", attributes={"friendly_name": "New"}))
+    await exporter.flush()
+    for entity_id in ("sensor.a", "sensor.b"):
+        exporter.enqueue(
+            make_sc(entity_id, attributes={"friendly_name": "Old"}, origin=Origin.SNAPSHOT)
+        )
+    await exporter.flush()
+    assert [(args[0], args[2]) for args in db.metadata] == [
+        (["sensor.a"], ["New"]),
+        (["sensor.b"], ["Old"]),
+    ]
+
+
+async def test_outage_still_going_on_at_stop_is_recorded(db: FakeDB) -> None:
+    """The next run can't know when it began, so stop() hands over an open marker."""
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter._set_state(WriterState.DISCONNECTED)
+    since = exporter._outage_since
+    exporter.set_pool(None)
+    [marker] = await exporter.stop()
+    assert marker.event == "db_outage"
+    assert marker.detail == {"from": since.isoformat(), "to": None, "spooled": 0}
+    assert await exporter.stop() == []
+
+
+async def test_refresh_stays_within_the_raw_retention(
+    db: FakeDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refreshing buckets whose raw data was dropped would empty them."""
+    refresh = AsyncMock()
+    monkeypatch.setattr(writer, "refresh_aggregates", refresh)
+    exporter = TimescaleExporter(pool=db.pool, retention_raw_days=30)
+    now = datetime.now(UTC)
+    exporter.refresh_from(now - timedelta(days=50))
+    await exporter._refresh_task
+    begin = refresh.await_args.args[1]
+    assert timedelta() <= begin - (now - timedelta(days=30)) <= timedelta(days=1, seconds=5)
+
+    exporter.refresh_from(now - timedelta(days=5))
+    await exporter._refresh_task
+    assert refresh.await_args.args[1] == now - timedelta(days=5)

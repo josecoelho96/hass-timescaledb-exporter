@@ -19,6 +19,7 @@ CONF_RETENTION_HOURLY_DAYS = "retention_hourly_days"
 CONF_RETENTION_DAILY_DAYS = "retention_daily_days"
 CONF_CHUNK_INTERVAL_HOURS = "chunk_interval_hours"
 CONF_SPOOL_MAX_MB = "spool_max_mb"
+CONF_IGNORE_STARTUP_UNAVAILABLE = "ignore_startup_unavailable"
 
 # Defaults
 DEFAULT_PORT = 5432
@@ -32,6 +33,7 @@ DEFAULT_RETENTION_DAILY_DAYS = 0  # 0 = keep forever
 DEFAULT_CHUNK_INTERVAL_HOURS = 24
 DEFAULT_MAX_QUEUE_SIZE = 50000  # ~25 MB worst case for typical events (~0.5 KB each)
 DEFAULT_SPOOL_MAX_MB = 512  # disk spool cap (WP4); 0 disables spooling
+DEFAULT_IGNORE_STARTUP_UNAVAILABLE = False
 
 # Option limits
 MIN_BATCH_SIZE = 1
@@ -61,6 +63,19 @@ class Origin(StrEnum):
     SNAPSHOT = "snapshot"  # startup snapshot of current states (WP6)
     BACKFILL = "backfill"  # copied from ha_states_legacy (WP5)
     RECORDER_IMPORT = "recorder_import"  # reserved: import from the HA recorder (WP9)
+
+
+class LifecycleEventType(StrEnum):
+    """Lifecycle markers (ha_lifecycle.event, WP6)."""
+
+    EXPORTER_START = "exporter_start"  # the integration was set up
+    HA_STARTED = "ha_started"  # Home Assistant started (or was already running at setup)
+    HA_STOP = "ha_stop"  # Home Assistant is stopping
+    EXPORTER_STOP = "exporter_stop"  # the entry was unloaded, or the final write ran
+    UNCLEAN_SHUTDOWN = "unclean_shutdown"  # the previous run didn't stop cleanly
+    # An earlier run has no stop marker, but part of the spool couldn't be read.
+    SHUTDOWN_UNKNOWN = "shutdown_unknown"
+    DB_OUTAGE = "db_outage"  # the writer was DISCONNECTED for a while
 
 
 class SupervisorState(StrEnum):

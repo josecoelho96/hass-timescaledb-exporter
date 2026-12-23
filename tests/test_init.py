@@ -72,7 +72,7 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
 
 
 def _queued(runtime, entity_id: str) -> bool:
-    return any(item.entity_id == entity_id for item in runtime.exporter._queue)
+    return any(getattr(item, "entity_id", None) == entity_id for item in runtime.exporter._queue)
 
 
 async def _wait_for(predicate, timeout: float = 5) -> None:  # noqa: ASYNC109

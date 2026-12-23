@@ -23,7 +23,9 @@ WP9  Optional extras                         ── after WP8, each item indepen
 WP10 Docs, CHANGELOG, version bump to 0.2.0 ── last
 ```
 
-You can run WP5 and WP7 in parallel once their dependencies are merged. Everything else is sequential.
+You can run WP5 and WP7 in parallel once their dependencies are merged. WP6 and WP7 can also run in parallel, because the piece they share (the queue item types of 6.2, with their spool records and insert statements) was built first, on its own branch. Everything else is sequential.
+
+Parallel sessions must not share a test database: the integration tests wipe it. Give each its own container and set `TIMESCALEDB_PORT`.
 
 ### 0.2 Reserved migration numbers
 

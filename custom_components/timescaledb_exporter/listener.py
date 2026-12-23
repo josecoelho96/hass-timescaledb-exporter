@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import Event, HomeAssistant, State, callback
 
+from .const import Origin
 from .db.writer import StateChange, TimescaleExporter, parse_state_numeric
 
 if TYPE_CHECKING:
@@ -16,11 +17,31 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def state_change_from_state(
+    state: State, *, is_state_change: bool | None, origin: Origin = Origin.LIVE
+) -> StateChange:
+    """Build the queue item for a Home Assistant state."""
+    return StateChange(
+        time=state.last_updated,
+        entity_id=state.entity_id,
+        state=state.state,
+        state_numeric=parse_state_numeric(state.state),
+        attributes=dict(state.attributes) if state.attributes else {},
+        context_id=state.context.id if state.context else None,
+        is_state_change=is_state_change,
+        origin=origin,
+    )
+
+
 def async_setup_listener(
     hass: HomeAssistant,
     exporter: TimescaleExporter,
+    ignore_initial_unavailable: Callable[[], bool] | None = None,
 ) -> Callable[[], None]:
     """Register a listener for all state change events.
+
+    While ``ignore_initial_unavailable()`` is true, an entity's first state is
+    dropped if it's unavailable or unknown (startup noise, WP6).
 
     Returns an unsubscribe callback.
     """
@@ -39,21 +60,21 @@ def async_setup_listener(
         if exporter.is_excluded(entity_id):
             return
 
-        state_str = new_state.state
-        attributes = dict(new_state.attributes) if new_state.attributes else {}
         old_state = event.data.get("old_state")
+        if (
+            old_state is None
+            and new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            and ignore_initial_unavailable is not None
+            and ignore_initial_unavailable()
+        ):
+            return
 
-        state_change = StateChange(
-            time=new_state.last_updated,
-            entity_id=entity_id,
-            state=state_str,
-            state_numeric=parse_state_numeric(state_str),
-            attributes=attributes,
-            context_id=new_state.context.id if new_state.context else None,
-            is_state_change=old_state is None or old_state.state != state_str,
+        exporter.enqueue(
+            state_change_from_state(
+                new_state,
+                is_state_change=old_state is None or old_state.state != new_state.state,
+            )
         )
-
-        exporter.enqueue(state_change)
 
     unsub = hass.bus.async_listen(EVENT_STATE_CHANGED, _state_changed_listener)
     _LOGGER.debug("State change listener registered")

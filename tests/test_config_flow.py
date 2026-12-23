@@ -359,3 +359,18 @@ async def test_reconfigure_flow_shows_errors(hass: HomeAssistant, entry: MockCon
     }
     assert suggested["host"] == "wrong.lan"
     assert entry.data["host"] == "localhost"
+
+
+async def test_options_flow_ignore_startup_unavailable(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """The startup noise option is off by default and is saved."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    defaults = {str(key): key.default() for key in result["data_schema"].schema}
+    assert defaults["ignore_startup_unavailable"] is False
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"ignore_startup_unavailable": True}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["ignore_startup_unavailable"] is True

@@ -191,7 +191,9 @@ async def test_outage_and_restart_lose_nothing(
     # ── Second run: HA starts while the DB is still down. ──
     spool2 = make_spool(tmp_path)
     await spool2.load()
-    assert spool2.pending_records == produced
+    # The states, and the db_outage marker of the outage still going on at the stop.
+    assert getattr(leftover[-1], "event", None) == "db_outage"
+    assert spool2.pending_records == produced + 1
     exporter2 = TimescaleExporter(
         pool=None, batch_size=20, flush_interval=0.05, max_queue_size=max_queue, spool=spool2
     )

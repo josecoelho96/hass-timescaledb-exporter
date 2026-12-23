@@ -26,11 +26,18 @@ from custom_components.timescaledb_exporter.db.aggregates import (
 from custom_components.timescaledb_exporter.db.sql import (
     CAGG_REFRESH_ORDER,
     INSERT_DEAD_LETTER_SQL,
+    INSERT_LIFECYCLE_SQL,
+    INSERT_RENAMES_SQL,
     REFRESH_CAGG_SQL,
     UPSERT_METADATA_SQL,
     WRITE_STATES_SQL,
 )
-from custom_components.timescaledb_exporter.db.writer import StateChange, TimescaleExporter
+from custom_components.timescaledb_exporter.db.writer import (
+    EntityRename,
+    LifecycleEvent,
+    StateChange,
+    TimescaleExporter,
+)
 from custom_components.timescaledb_exporter.spool import DiskSpool, decode_item, encode_item
 
 BASE_TIME = datetime(2026, 1, 1, tzinfo=UTC)
@@ -169,7 +176,7 @@ def test_decode_keeps_attributes_as_json_text() -> None:
     [
         "not json",
         "[]",
-        '{"k":"l","t":"2026-01-01T00:00:00+00:00"}',  # lifecycle: WP6
+        '{"k":"l","t":"2026-01-01T00:00:00+00:00"}',  # no event
         '{"k":"s","t":"2026-01-01T00:00:00","e":"sensor.x"}',  # naive time
         '{"k":"s","t":"2026-01-01T00:00:00+00:00"}',  # no entity_id
         '{"k":"s","t":"2026-01-01T00:00:00+00:00","e":"sensor.x","a":{"x":1}}',
@@ -837,3 +844,113 @@ async def test_refresh_aggregates_calls_every_cagg_per_piece() -> None:
     assert [c[1] for c in calls[:2]] == ["ha_states_5min", "ha_states_5min"]
     assert all(c[0] == REFRESH_CAGG_SQL for c in calls)
     assert all(c.kwargs["timeout"] == 1800 for c in conn.execute.call_args_list)
+
+
+# ── Lifecycle and rename items (shared by WP6 and WP7) ───────────────────────
+
+LIFECYCLE = LifecycleEvent(BASE_TIME, "db_outage", "2026.12.1", {"spooled": 3})
+RENAME = EntityRename(BASE_TIME, "sensor.a", "sensor.b", "uid", "mqtt", "event")
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        LIFECYCLE,
+        LifecycleEvent(BASE_TIME, "ha_stop"),
+        RENAME,
+        EntityRename(BASE_TIME, "sensor.a", "sensor.b", None, None, "registry_diff"),
+    ],
+)
+def test_other_item_types_round_trip(item: LifecycleEvent | EntityRename) -> None:
+    assert decode_item(encode_item(item)) == item
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"k":"l","t":"2026-01-01T00:00:00+00:00","ev":"ha_stop","d":"text"}',
+        '{"k":"r","t":"2026-01-01T00:00:00+00:00","old":"sensor.a","src":"event"}',
+        '{"k":"r","t":"2026-01-01T00:00:00+00:00","old":"a.a","new":"a.b","u":1,"src":"event"}',
+        '{"k":"x","t":"2026-01-01T00:00:00+00:00"}',
+    ],
+)
+def test_invalid_other_item_types_are_rejected(line: str) -> None:
+    with pytest.raises((ValueError, KeyError)):
+        decode_item(line)
+
+
+async def test_mixed_segment_is_replayed_without_refresh_for_old_markers(tmp_path: Path) -> None:
+    """All types replay; only states count towards the aggregate refresh."""
+    calls: list[str] = []
+    db = DedupDB()
+    execute = db.conn.execute.side_effect
+
+    async def _execute(sql: str, *args: Any, **kwargs: Any) -> str:
+        if sql in (INSERT_LIFECYCLE_SQL, INSERT_RENAMES_SQL):
+            calls.append(sql)
+            return "INSERT 0 1"
+        return await execute(sql, *args, **kwargs)
+
+    db.conn.execute.side_effect = _execute
+    spool = make_spool(tmp_path)
+    recent = sc(1, time=datetime.now(UTC))
+    await spool.append([LIFECYCLE, RENAME, recent])
+    exporter = TimescaleExporter(db.pool, flush_interval=0.01, spool=spool)
+    await exporter.start()
+    await wait_for(lambda: spool.pending_records == 0)
+    assert await exporter.stop() == []
+
+    assert calls == [INSERT_LIFECYCLE_SQL, INSERT_RENAMES_SQL]
+    assert list(db.rows) == [("sensor.temp", recent.time)]
+    assert exporter.stats.total_replayed == 3
+    assert db.refreshes == []
+
+
+async def test_cap_keeps_lifecycle_markers(tmp_path: Path) -> None:
+    """A stop marker lost to the cap would make its run look like a crash."""
+    line_size = len(encode_item(sc(1)))
+    spool = make_spool(tmp_path, max_bytes=line_size * 6)
+    await spool.append([LIFECYCLE, sc(0)])
+    for i in range(1, 30):
+        assert await spool.append([sc(i)]) == 1
+    assert await spool.append([LIFECYCLE, *(sc(i) for i in range(30, 45))]) == 16
+    items = []
+    while segment := await spool.oldest_segment():
+        items += await spool.read_segment(segment)
+        await spool.delete_segment(segment)
+    assert items.count(LIFECYCLE) == 2
+    assert len(items) + spool.dropped_records == 47
+    assert not spool.lost_records
+
+
+@pytest.mark.parametrize(("tail", "lost"), [(b"garbage\n", True), (b'{"k":"s","t', False)])
+async def test_lost_records(tmp_path: Path, tail: bytes, lost: bool) -> None:
+    """A line cut short by a crash isn't something that was saved and then lost."""
+    await make_spool(tmp_path).append([sc(1)])
+    [path] = tmp_path.glob("seg-*.jsonl")  # noqa: ASYNC240
+    with path.open("ab") as f:
+        f.write(tail)
+    spool = make_spool(tmp_path)
+    await spool.load()
+    assert len(await spool.read_segment(await spool.oldest_segment())) == 1
+    assert spool.corrupt_records == 1
+    assert spool.lost_records is lost
+
+
+def test_refresh_pieces_cover_at_least_a_day() -> None:
+    """A remainder of a few hours would be rejected for the daily aggregates."""
+    lo = datetime(2026, 1, 1, tzinfo=UTC)
+    hi = lo + timedelta(days=60, hours=5)
+    middle = lo + timedelta(days=30)
+    assert refresh_pieces(lo, hi) == [(lo, middle), (middle, hi)]
+    hi = lo + timedelta(days=31)
+    assert refresh_pieces(lo, hi) == [(lo, middle), (middle, hi)]
+
+
+async def test_refresh_of_less_than_a_day_is_left_to_the_policies() -> None:
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    now = datetime.now(UTC)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    await refresh_aggregates(conn, today, now)
+    conn.execute.assert_not_awaited()

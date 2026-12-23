@@ -12,6 +12,8 @@ from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.loader import async_get_integration
+from homeassistant.util.hass_dict import HassKey
 import voluptuous as vol
 
 from .const import (
@@ -20,9 +22,13 @@ from .const import (
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
     CONF_FLUSH_INTERVAL,
+    CONF_IGNORE_STARTUP_UNAVAILABLE,
+    CONF_RETENTION_RAW_DAYS,
     CONF_SPOOL_MAX_MB,
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL,
+    DEFAULT_IGNORE_STARTUP_UNAVAILABLE,
+    DEFAULT_RETENTION_RAW_DAYS,
     DEFAULT_SPOOL_MAX_MB,
     DOMAIN,
     ISSUE_LEGACY_DATA_READY_TO_DROP,
@@ -33,6 +39,7 @@ from .db import TimescaleExporter
 from .db.backfill import LegacyBackfill, LegacyDropRefused, drop_legacy_data
 from .db.connection import ConnectionSupervisor
 from .db.housekeeping import Housekeeping
+from .lifecycle import LifecycleTracker
 from .listener import async_setup_listener
 from .spool import DiskSpool, spool_directory
 
@@ -47,6 +54,9 @@ DROP_LEGACY_DATA_SCHEMA = vol.Schema(
 )
 
 
+# Shutdown sequences still running, by entry id (see _async_load_spool).
+DATA_SHUTDOWN_TASKS: HassKey[dict[str, set[asyncio.Task[None]]]] = HassKey(f"{DOMAIN}_shutdown")
+
 type TimescaleDBExporterConfigEntry = ConfigEntry[TimescaleExporterRuntimeData]
 
 
@@ -60,6 +70,7 @@ class TimescaleExporterRuntimeData:
         spool: DiskSpool,
         backfill: LegacyBackfill,
         housekeeping: Housekeeping,
+        lifecycle: LifecycleTracker,
     ) -> None:
         """Initialize runtime data."""
         self.exporter = exporter
@@ -67,6 +78,7 @@ class TimescaleExporterRuntimeData:
         self.spool = spool
         self.backfill = backfill
         self.housekeeping = housekeeping
+        self.lifecycle = lifecycle
 
     @property
     def pool(self) -> asyncpg.Pool | None:
@@ -151,6 +163,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
         on_undefined_table=_request_remigrate,
         spool=spool,
+        retention_raw_days=options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS),
     )
     supervisor = ConnectionSupervisor(hass, entry, exporter)
     # WP5: the legacy backfill and the daily housekeeping start once the
@@ -163,6 +176,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     )
     supervisor.add_ready_callback(backfill.async_on_ready)
     supervisor.add_ready_callback(housekeeping.async_on_ready)
+    lifecycle = LifecycleTracker(hass, entry, exporter, spool)
+    supervisor.add_ready_callback(lifecycle.async_on_ready)
     await exporter.start()
     entry.runtime_data = TimescaleExporterRuntimeData(
         exporter=exporter,
@@ -170,6 +185,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         spool=spool,
         backfill=backfill,
         housekeeping=housekeeping,
+        lifecycle=lifecycle,
     )
 
     # 2. Cleanup, in order: stop the supervisor, drain the writer (what it
@@ -182,11 +198,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     #    on_unload callbacks run last-registered first, so registering this
     #    before the listener removes the listener before the writer drains.
     shutdown_task: asyncio.Task[None] | None = None
+    shutdown_tasks = hass.data.setdefault(DATA_SHUTDOWN_TASKS, {})
 
     async def _async_stop_writing() -> None:
+        await lifecycle.stop()
         await backfill.stop()
         await housekeeping.stop()
         await supervisor.stop()
+        lifecycle.async_record_stop()
         leftover = await exporter.stop()
         if leftover:
             await exporter.spool_leftovers(leftover)
@@ -198,6 +217,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
             shutdown_task = hass.async_create_task(
                 _async_stop_writing(), "timescaledb_exporter shutdown", eager_start=True
             )
+            running = shutdown_tasks.setdefault(entry.entry_id, set())
+            running.add(shutdown_task)
+            shutdown_task.add_done_callback(running.discard)
         await shutdown_task
 
     entry.async_on_unload(_async_shutdown)
@@ -220,14 +242,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
 
     entry.async_on_unload(_remove_final_write_listener)
 
-    # 3. Capture state changes immediately.
-    entry.async_on_unload(async_setup_listener(hass, exporter))
+    # 3. Record this start, capture state changes immediately, and queue a
+    #    snapshot of all states once Home Assistant has started (WP6).
+    def _ignore_initial_unavailable() -> bool:
+        return not lifecycle.ha_started and entry.options.get(
+            CONF_IGNORE_STARTUP_UNAVAILABLE, DEFAULT_IGNORE_STARTUP_UNAVAILABLE
+        )
+
+    integration = await async_get_integration(hass, DOMAIN)
+    entry.async_on_unload(async_setup_listener(hass, exporter, _ignore_initial_unavailable))
+    lifecycle.async_start(str(integration.version))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     # 4. Load the spool and connect, migrate and apply policies, in the
     #    background: setup doesn't wait for the disk or the database.
+    earlier_shutdowns = set(shutdown_tasks.get(entry.entry_id, ()))
     entry.async_create_background_task(
-        hass, _async_load_spool(spool), "timescaledb_exporter spool load"
+        hass,
+        _async_load_spool(spool, lifecycle, earlier_shutdowns),
+        "timescaledb_exporter spool load",
     )
     supervisor.start()
 
@@ -238,14 +271,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     return True
 
 
-async def _async_load_spool(spool: DiskSpool) -> None:
-    """Scan the spool left by earlier runs; on failure, run without spooling."""
+async def _async_load_spool(
+    spool: DiskSpool,
+    lifecycle: LifecycleTracker,
+    earlier_shutdowns: set[asyncio.Task[None]],
+) -> None:
+    """Scan the spool left by earlier runs; on failure, run without spooling.
+
+    On a reload, Home Assistant waits only 10 s for the old run to shut down.
+    Let it finish first, or what it's still spooling would be missed.
+    """
+    if earlier_shutdowns:
+        await asyncio.wait(earlier_shutdowns)
     try:
         await spool.load()
     except OSError:
         _LOGGER.exception("Can't read the TimescaleDB disk spool; continuing without it")
         spool.load_failed = True
         spool.max_bytes = 0
+    lifecycle.async_spool_loaded()
 
 
 async def _async_options_updated(
@@ -261,6 +305,10 @@ async def _async_options_updated(
     )
     runtime.exporter.set_spool_max_bytes(
         options.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB) * 1024 * 1024
+    )
+
+    runtime.exporter.retention_raw_days = options.get(
+        CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS
     )
 
     # Policies are applied now if the database is ready; otherwise the next

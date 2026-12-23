@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from .const import Origin
 from .db.serialize import json_dumps, serialize_attributes
-from .db.writer import QueueItem, StateChange
+from .db.writer import EntityRename, LifecycleEvent, QueueItem, StateChange
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -40,7 +40,6 @@ SEGMENT_PREFIX = "seg-"
 SEGMENT_SUFFIX = ".jsonl"
 
 KIND_STATE = "s"
-# Reserved record kinds: lifecycle events (WP6) and entity renames (WP7).
 KIND_LIFECYCLE = "l"
 KIND_RENAME = "r"
 
@@ -63,6 +62,28 @@ def encode_item(item: QueueItem) -> str:
     Attributes are stored as the sanitized JSON text from
     ``serialize_attributes``, so replay sends them as they are.
     """
+    if isinstance(item, LifecycleEvent):
+        return _dump_line(
+            {
+                "k": KIND_LIFECYCLE,
+                "t": item.time.isoformat(),
+                "ev": item.event,
+                "v": item.ha_version,
+                "d": item.detail,
+            }
+        )
+    if isinstance(item, EntityRename):
+        return _dump_line(
+            {
+                "k": KIND_RENAME,
+                "t": item.time.isoformat(),
+                "old": item.old,
+                "new": item.new,
+                "u": item.unique_id,
+                "p": item.platform,
+                "src": item.source,
+            }
+        )
     record: dict[str, Any] = {
         "k": KIND_STATE,
         "t": item.time.isoformat(),
@@ -74,6 +95,10 @@ def encode_item(item: QueueItem) -> str:
         "sc": item.is_state_change,
         "o": str(item.origin),
     }
+    return _dump_line(record)
+
+
+def _dump_line(record: dict[str, Any]) -> str:
     return json_dumps(record) + "\n"
 
 
@@ -83,11 +108,15 @@ def decode_item(line: str) -> QueueItem:
     if not isinstance(record, dict):
         raise ValueError("record is not an object")
     kind = record.get("k")
-    if kind != KIND_STATE:
+    if kind not in (KIND_STATE, KIND_LIFECYCLE, KIND_RENAME):
         raise ValueError(f"unsupported record kind {kind!r}")
     when = datetime.fromisoformat(record["t"])
     if when.tzinfo is None:
         raise ValueError("timestamp without a time zone")
+    if kind == KIND_LIFECYCLE:
+        return _decode_lifecycle(when, record)
+    if kind == KIND_RENAME:
+        return _decode_rename(when, record)
     entity_id = record["e"]
     if not isinstance(entity_id, str) or not entity_id:
         raise ValueError("missing entity_id")
@@ -114,6 +143,43 @@ def decode_item(line: str) -> QueueItem:
         is_state_change=is_state_change,
         origin=Origin(record.get("o", Origin.LIVE)),
     )
+
+
+def _decode_lifecycle(when: datetime, record: dict[str, Any]) -> LifecycleEvent:
+    detail = record.get("d")
+    if detail is not None and not isinstance(detail, dict):
+        raise ValueError("detail must be an object")
+    return LifecycleEvent(
+        time=when,
+        event=_required_text(record, "ev"),
+        ha_version=_optional_text(record, "v"),
+        detail=detail,
+    )
+
+
+def _decode_rename(when: datetime, record: dict[str, Any]) -> EntityRename:
+    return EntityRename(
+        time=when,
+        old=_required_text(record, "old"),
+        new=_required_text(record, "new"),
+        unique_id=_optional_text(record, "u"),
+        platform=_optional_text(record, "p"),
+        source=_required_text(record, "src"),
+    )
+
+
+def _required_text(record: dict[str, Any], key: str) -> str:
+    value = record[key]
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} must be non-empty text")
+    return value
+
+
+def _optional_text(record: dict[str, Any], key: str) -> str | None:
+    value = record.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be text")
+    return value
 
 
 # ── Spool ────────────────────────────────────────────────────────────────────
@@ -155,6 +221,9 @@ class DiskSpool:
         self.corrupt_records = 0
         self.dropped_records = 0
         self.load_failed = False
+        # Complete lines (or whole segments) couldn't be read, so something that
+        # was saved is missing. A line cut short by a crash doesn't count.
+        self.lost_records = False
 
     # ── Properties ──────────────────────────────────────────────────────────
 
@@ -230,6 +299,7 @@ class DiskSpool:
                     size, records = _count_lines(path)
                 except OSError as err:
                     _LOGGER.warning("Can't read spool segment %s: %r", path, err)
+                    self.lost_records = True
                     continue
                 if size == 0:
                     _remove_quietly(path)
@@ -279,7 +349,9 @@ class DiskSpool:
                 total -= len(lines[skipped])
                 skipped += 1
             if skipped:
-                lines = lines[skipped:]
+                markers = [line for line in lines[:skipped] if _is_marker(line)]
+                skipped -= len(markers)
+                lines = markers + lines[skipped + len(markers) :]
                 self._count_dropped(skipped)
                 _LOGGER.warning(
                     "TimescaleDB spool cap (%d MiB) is smaller than one batch; dropped the "
@@ -287,29 +359,50 @@ class DiskSpool:
                     max_bytes // 1048576,
                     skipped,
                 )
-            self._make_room(total, max_bytes)
+            rescued = self._make_room(total, max_bytes)
+            lines = rescued + lines
             try:
-                written = self._write_lines(lines)
+                self._write_lines(lines)
             except OSError as err:
                 _LOGGER.error("Can't write to the TimescaleDB spool (%r)", err)
                 self._active = None  # don't append after a possibly partial line
+                if rescued:
+                    self.lost_records = True
                 return 0
-        return written + skipped + unencodable
+        return len(items)
 
-    def _make_room(self, incoming: int, max_bytes: int) -> None:
-        """Delete the oldest segments until ``incoming`` bytes fit under the cap."""
+    def _make_room(self, incoming: int, max_bytes: int) -> list[bytes]:
+        """Delete the oldest segments until ``incoming`` bytes fit under the cap.
+
+        Returns the lifecycle markers they held, to be written again: there are
+        only a few, and a lost stop marker would look like a crash.
+        """
+        markers: list[bytes] = []
         while self._segments and self.size_bytes + incoming > max_bytes:
             seg = self._segments.pop(0)
             if self._active is seg:
                 self._active = None
+            found = self._read_markers(seg)
+            markers += found
+            dropped = seg.records - len(found)
             _remove_quietly(seg.path)
-            self._count_dropped(seg.records)
+            self._count_dropped(dropped)
             _LOGGER.warning(
                 "TimescaleDB spool is full (%d MiB); deleted the oldest segment and its "
                 "%d state change(s)",
                 max_bytes // 1048576,
-                seg.records,
+                dropped,
             )
+        return markers
+
+    def _read_markers(self, seg: SpoolSegment) -> list[bytes]:
+        try:
+            with open(seg.path, "rb") as f:
+                return [line for line in f if _is_marker(line)]
+        except OSError as err:
+            _LOGGER.warning("Can't read spool segment %s: %r", seg.path, err)
+            self.lost_records = True
+            return []
 
     def _segment_max(self) -> int:
         """Segment size: at most an eighth of the cap, so the cap drops little at a time."""
@@ -364,6 +457,8 @@ class DiskSpool:
                         items.append(decode_item(raw.decode("utf-8")))
                     except (ValueError, KeyError, TypeError) as err:
                         corrupt += 1
+                        if raw.endswith(b"\n"):
+                            self.lost_records = True
                         _LOGGER.debug("Skipping corrupt spool line in %s: %r", seg.name, err)
         except FileNotFoundError:
             return []
@@ -384,6 +479,7 @@ class DiskSpool:
         possible) and kept for inspection; it is never loaded again.
         """
         with self._lock:
+            self.lost_records = True
             if self._active is seg:
                 self._active = None
             if self.contains(seg):
@@ -412,6 +508,18 @@ class DiskSpool:
         """Count records lost to the cap. Lock held."""
         if count > 0:
             self.dropped_records += count
+
+
+def _is_marker(line: bytes) -> bool:
+    """Return True if a spool line is a valid lifecycle marker."""
+    if not line.endswith(b"\n") or b'"k"' not in line[:8]:
+        return False
+    if b'"' + KIND_STATE.encode() + b'"' in line[:12]:
+        return False  # the usual case: no need to parse it
+    try:
+        return isinstance(decode_item(line.decode("utf-8")), LifecycleEvent)
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def _count_lines(path: str) -> tuple[int, int]:

@@ -34,6 +34,7 @@ from .const import (
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
     CONF_FLUSH_INTERVAL,
+    CONF_IGNORE_STARTUP_UNAVAILABLE,
     CONF_RETENTION_DAILY_DAYS,
     CONF_RETENTION_HOURLY_DAYS,
     CONF_RETENTION_RAW_DAYS,
@@ -43,6 +44,7 @@ from .const import (
     DEFAULT_COMPRESSION_AFTER_DAYS,
     DEFAULT_DATABASE,
     DEFAULT_FLUSH_INTERVAL,
+    DEFAULT_IGNORE_STARTUP_UNAVAILABLE,
     DEFAULT_PORT,
     DEFAULT_RETENTION_DAILY_DAYS,
     DEFAULT_RETENTION_HOURLY_DAYS,
@@ -352,6 +354,12 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                         unit_of_measurement="MiB",
                     )
                 ),
+                vol.Optional(
+                    CONF_IGNORE_STARTUP_UNAVAILABLE,
+                    default=current.get(
+                        CONF_IGNORE_STARTUP_UNAVAILABLE, DEFAULT_IGNORE_STARTUP_UNAVAILABLE
+                    ),
+                ): BooleanSelector(),
             }
         )
 

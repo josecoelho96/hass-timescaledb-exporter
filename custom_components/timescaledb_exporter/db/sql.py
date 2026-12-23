@@ -184,6 +184,93 @@ ORDER BY range_start
 
 COMPRESS_CHUNK_SQL = "SELECT compress_chunk($1::regclass, if_not_compressed => TRUE)"
 
+# ── Lifecycle events (WP6, V009) and entity renames (WP7, V010) ─────────────
+
+INSERT_LIFECYCLE_SQL = """
+INSERT INTO ha_lifecycle (time, event, ha_version, detail)
+SELECT t, e, v, d::jsonb
+FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[]) AS u(t, e, v, d)
+ON CONFLICT (time, event) DO NOTHING
+"""
+
+# Runs of this config entry ($2), other than this one ($1), that recorded no stop
+# marker and haven't been reported yet, oldest first, with their last marker. Runs
+# are matched by id, not by time: the clock can be behind at boot. A run without a
+# disk spool is skipped, since its stop markers are lost if the database is down
+# when it stops.
+UNCLEAN_RUNS_SQL = """
+SELECT s.detail->>'run' AS run, l.time AS last_time, l.event AS last_event,
+       (SELECT min(n.time) FROM ha_lifecycle n
+        WHERE n.event = 'exporter_start' AND n.time > l.time
+          AND n.detail->>'instance' = $2) AS next_start
+FROM ha_lifecycle s
+CROSS JOIN LATERAL (
+    SELECT time, event FROM ha_lifecycle m
+    WHERE m.detail->>'run' = s.detail->>'run'
+    ORDER BY time DESC LIMIT 1
+) l
+WHERE s.event = 'exporter_start'
+  AND s.detail->>'run' <> $1
+  AND s.detail->>'instance' = $2
+  AND s.detail->>'spool' = 'true'
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_lifecycle e
+      WHERE e.event IN ('ha_stop', 'exporter_stop') AND e.detail->>'run' = s.detail->>'run')
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_lifecycle u
+      WHERE u.event IN ('unclean_shutdown', 'shutdown_unknown')
+        AND u.detail->>'crashed_run' = s.detail->>'run')
+ORDER BY s.time
+"""
+
+# Last state a crashed run captured, between its last marker and the next start.
+# Snapshot rows are skipped: the next run's snapshot can hold states set shortly
+# before its exporter_start.
+LAST_STATE_BETWEEN_SQL = (
+    "SELECT max(time) FROM ha_states WHERE time > $1 AND time < $2 AND origin <> 'snapshot'"
+)
+
+# Start of the raw data, if the aggregates go back further than it does: what's
+# before it was dropped by the retention policy, so those buckets must not be
+# refreshed. Rounded up to a whole day. NULL if nothing was dropped.
+RAW_DROPPED_BEFORE_SQL = """
+SELECT CASE WHEN a.first_bucket < COALESCE(r.first_chunk, NOW())
+            THEN time_bucket('1 day', COALESCE(r.first_chunk, NOW())
+                             + INTERVAL '1 day' - INTERVAL '1 microsecond') END
+FROM (SELECT min(range_start) AS first_chunk
+      FROM timescaledb_information.chunks
+      WHERE hypertable_schema = current_schema() AND hypertable_name = 'ha_states') r,
+     (SELECT LEAST((SELECT min(bucket) FROM ha_states_5min),
+                   (SELECT min(bucket) FROM ha_states_hourly),
+                   (SELECT min(bucket) FROM ha_states_daily),
+                   (SELECT min(bucket) FROM ha_state_changes_hourly),
+                   (SELECT min(bucket) FROM ha_state_changes_daily)) AS first_bucket) a
+"""
+
+# Oldest of these snapshot rows ($1 entity_ids, $2 times) that isn't in the
+# aggregates yet. The state change aggregates are refreshed last and count every
+# snapshot row, so they tell whether the whole refresh was done.
+SNAPSHOT_NOT_AGGREGATED_SQL = """
+SELECT min(s.time)
+FROM unnest($1::text[], $2::timestamptz[]) AS i(entity_id, time)
+JOIN ha_states s ON s.entity_id = i.entity_id AND s.time = i.time
+WHERE s.origin = 'snapshot'
+  AND (NOT EXISTS (
+          SELECT 1 FROM ha_state_changes_hourly h
+          WHERE h.entity_id = s.entity_id AND h.bucket = time_bucket('1 hour', s.time)
+            AND h.state IS NOT DISTINCT FROM s.state)
+       OR NOT EXISTS (
+          SELECT 1 FROM ha_state_changes_daily d
+          WHERE d.entity_id = s.entity_id AND d.bucket = time_bucket('1 day', s.time)
+            AND d.state IS NOT DISTINCT FROM s.state))
+"""
+
+INSERT_RENAMES_SQL = """
+INSERT INTO ha_entity_renames (time, old_entity_id, new_entity_id, unique_id, platform, source)
+SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+ON CONFLICT (time, old_entity_id, new_entity_id) DO NOTHING
+"""
+
 # ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────
 
 # Legacy continuous aggregates, top-down (each before the one it's built on).
