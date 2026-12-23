@@ -706,6 +706,8 @@ class TimescaleExporter:
             inserted = len(rows)
         self.stats.total_writes += inserted
         self.stats.total_duplicates += len(rows) - inserted
+        if inserted and self._running:
+            self._refresh_for_old_snapshot(rows)
         _LOGGER.debug("Wrote %d state change(s), %d duplicate(s)", inserted, len(rows) - inserted)
 
     async def _dead_letter(self, row: QueueItem, err: BaseException) -> None:
@@ -1010,6 +1012,12 @@ class TimescaleExporter:
         if self._refresh_task is None or self._refresh_task.done():
             self._refresh_task = asyncio.create_task(self._refresh_loop())
 
+    def _refresh_for_old_snapshot(self, rows: list[StateChange]) -> None:
+        """Refresh the aggregates if a startup snapshot wrote states from days ago (WP6)."""
+        oldest = min((r.time for r in rows if r.origin == Origin.SNAPSHOT), default=None)
+        if oldest is not None and oldest < datetime.now(UTC) - REPLAY_REFRESH_AGE:
+            self._schedule_refresh(oldest)
+
     async def _refresh_loop(self) -> None:
         """Refresh pending windows, retrying with backoff until each succeeds."""
         attempt = 0
@@ -1029,7 +1037,7 @@ class TimescaleExporter:
                 attempt += 1
                 if attempt == 1:
                     _LOGGER.warning(
-                        "Couldn't refresh the continuous aggregates after replaying the spool "
+                        "Couldn't refresh the continuous aggregates after writing old states "
                         "(from %s): %r; retrying",
                         start.isoformat(),
                         err,
@@ -1059,6 +1067,10 @@ class TimescaleExporter:
         for row in rows:
             if row.state is None or row.state in IGNORED_STATES:
                 continue
+            if row.origin == Origin.SNAPSHOT and (
+                row.entity_id in latest or row.entity_id in self._metadata_cache
+            ):
+                continue  # a live row, which is newer, already supplied it
             latest[row.entity_id] = row
 
         now = time.monotonic()

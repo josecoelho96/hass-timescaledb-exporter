@@ -193,17 +193,35 @@ FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[]) AS u(t, e, v,
 ON CONFLICT (time, event) DO NOTHING
 """
 
-# Last marker of the previous run ($1 = this run's exporter_start). db_outage says
-# nothing about how a run ended, and one recorded during the final drain is newer
-# than exporter_stop.
-LAST_LIFECYCLE_BEFORE_SQL = """
-SELECT time, event FROM ha_lifecycle
-WHERE time < $1 AND event <> 'db_outage'
-ORDER BY time DESC LIMIT 1
+# Runs ($1 = this run's id) that recorded no stop marker and haven't been reported
+# yet, oldest first, with their last marker. Runs are matched by id, not by time:
+# the clock can be behind at boot. A run without a disk spool is skipped, since its
+# stop markers are lost if the database is down when it stops.
+UNCLEAN_RUNS_SQL = """
+SELECT s.detail->>'run' AS run, l.time AS last_time, l.event AS last_event,
+       (SELECT min(n.time) FROM ha_lifecycle n
+        WHERE n.event = 'exporter_start' AND n.time > l.time) AS next_start
+FROM ha_lifecycle s
+CROSS JOIN LATERAL (
+    SELECT time, event FROM ha_lifecycle m
+    WHERE m.detail->>'run' = s.detail->>'run'
+    ORDER BY time DESC LIMIT 1
+) l
+WHERE s.event = 'exporter_start'
+  AND s.detail->>'run' <> $1
+  AND s.detail->>'spool' = 'true'
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_lifecycle e
+      WHERE e.event IN ('ha_stop', 'exporter_stop') AND e.detail->>'run' = s.detail->>'run')
+  AND NOT EXISTS (
+      SELECT 1 FROM ha_lifecycle u
+      WHERE u.event = 'unclean_shutdown' AND u.detail->>'crashed_run' = s.detail->>'run')
+ORDER BY s.time
 """
 
-# Last state the previous run captured. Snapshot rows are skipped: this run's
-# snapshot can hold states set shortly before its exporter_start.
+# Last state a crashed run captured, between its last marker and the next start.
+# Snapshot rows are skipped: the next run's snapshot can hold states set shortly
+# before its exporter_start.
 LAST_STATE_BETWEEN_SQL = (
     "SELECT max(time) FROM ha_states WHERE time > $1 AND time < $2 AND origin <> 'snapshot'"
 )

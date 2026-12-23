@@ -921,3 +921,42 @@ async def test_no_db_outage_marker_for_a_short_failure(db: FakeDB) -> None:
     await exporter.flush()
     assert exporter.stats.total_retries == 1
     assert db.lifecycle == []
+
+
+async def test_snapshot_rows_do_not_replace_live_metadata(db: FakeDB) -> None:
+    """A startup snapshot is written late: its attributes may be out of date."""
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter.enqueue(make_sc("sensor.a", attributes={"friendly_name": "New"}))
+    await exporter.flush()
+    for entity_id in ("sensor.a", "sensor.b"):
+        exporter.enqueue(
+            make_sc(entity_id, attributes={"friendly_name": "Old"}, origin=Origin.SNAPSHOT)
+        )
+    await exporter.flush()
+    assert [(args[0], args[2]) for args in db.metadata] == [
+        (["sensor.a"], ["New"]),
+        (["sensor.b"], ["Old"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("origin", "age", "inserted", "refreshed"),
+    [
+        (Origin.SNAPSHOT, timedelta(days=8), 1, True),
+        (Origin.SNAPSHOT, timedelta(days=8), 0, False),  # already captured
+        (Origin.SNAPSHOT, timedelta(hours=1), 1, False),  # the policies cover it
+        (Origin.LIVE, timedelta(days=8), 1, False),
+    ],
+)
+async def test_old_snapshot_rows_refresh_the_aggregates(
+    db: FakeDB, origin: Origin, age: timedelta, inserted: int, refreshed: bool
+) -> None:
+    db.write_handler = lambda ids: inserted
+    exporter = TimescaleExporter(pool=db.pool)
+    exporter._schedule_refresh = MagicMock()
+    await exporter.start()
+    when = datetime.now(UTC) - age
+    exporter.enqueue(make_sc(time=when, origin=origin))
+    await exporter.flush()
+    await exporter.stop()
+    assert exporter._schedule_refresh.call_args_list == ([((when,),)] if refreshed else [])

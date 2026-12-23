@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import (
@@ -19,9 +20,15 @@ from homeassistant.loader import async_get_integration
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.timescaledb_exporter import lifecycle as lifecycle_module
-from custom_components.timescaledb_exporter.const import DOMAIN, Origin
-from custom_components.timescaledb_exporter.db.sql import LAST_STATE_BETWEEN_SQL
+from custom_components.timescaledb_exporter import (
+    DATA_SHUTDOWN_TASKS,
+    lifecycle as lifecycle_module,
+)
+from custom_components.timescaledb_exporter.const import DOMAIN, Origin, WriterState
+from custom_components.timescaledb_exporter.db.sql import (
+    LAST_STATE_BETWEEN_SQL,
+    UNCLEAN_RUNS_SQL,
+)
 from custom_components.timescaledb_exporter.db.writer import (
     LifecycleEvent,
     QueueItem,
@@ -92,7 +99,8 @@ async def test_markers_of_a_full_run(
     assert _events(list(queue)) == ["exporter_start"]
     start = queue[0]
     integration = await async_get_integration(hass, DOMAIN)
-    assert start.detail == {"version": str(integration.version)}
+    run_id = config_entry.runtime_data.lifecycle.run_id
+    assert start.detail == {"run": run_id, "version": str(integration.version), "spool": True}
     assert start.ha_version == HA_VERSION
 
     hass.set_state(CoreState.running)
@@ -109,6 +117,8 @@ async def test_markers_of_a_full_run(
     expected = ["exporter_start", "ha_started", "ha_stop", "exporter_stop"]
     spooled = _spooled(isolated_spool_directory)
     assert _events(spooled) == expected
+    markers = [item for item in spooled if isinstance(item, LifecycleEvent)]
+    assert {item.detail["run"] for item in markers} == {run_id}
     states = {item.entity_id for item in spooled if isinstance(item, StateChange)}
     assert {f"sensor.final_{i}" for i in range(5)} <= states
     stats = config_entry.runtime_data.exporter.stats
@@ -140,15 +150,43 @@ async def test_unload_records_exporter_stop_and_removes_the_listeners(
 
 
 async def test_reload_while_running_records_ha_started_and_snapshots(
-    hass: HomeAssistant, config_entry: MockConfigEntry, db_down: None
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    db_down: None,
+    isolated_spool_directory: str,
 ) -> None:
-    """With Home Assistant already running, the snapshot is taken at setup."""
+    """The snapshot is taken at setup; with the DB down it's spooled last on unload."""
     hass.states.async_set("sensor.before", "1")
     await _setup(hass, config_entry)
     queue = list(config_entry.runtime_data.exporter._queue)
     assert _events(queue) == ["exporter_start", "ha_started"]
-    rows = [i for i in queue if isinstance(i, StateChange) and i.entity_id == "sensor.before"]
-    assert [(r.origin, r.is_state_change) for r in rows] == [(Origin.SNAPSHOT, None)]
+    hass.states.async_set("sensor.before", "2")
+    await _unload(hass, config_entry)
+
+    states = [i for i in _spooled(isolated_spool_directory) if isinstance(i, StateChange)]
+    rows = [r for r in states if r.entity_id == "sensor.before"]
+    assert [(r.state, r.origin, r.is_state_change) for r in rows] == [
+        ("2", Origin.LIVE, True),
+        ("1", Origin.SNAPSHOT, None),
+    ]
+
+
+async def test_setup_waits_for_the_old_run_before_scanning_the_spool(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db_down: None
+) -> None:
+    """An old run still shutting down may not have spooled its leftovers yet."""
+    release = asyncio.Event()
+    old_run = hass.async_create_background_task(release.wait(), "old run")
+    hass.data[DATA_SHUTDOWN_TASKS] = {config_entry.entry_id: {old_run}}
+    await _setup(hass, config_entry)
+    lifecycle = config_entry.runtime_data.lifecycle
+    await asyncio.sleep(0.05)
+    assert not lifecycle.spool_loaded.is_set()
+
+    release.set()
+    async with asyncio.timeout(5):
+        await lifecycle.spool_loaded.wait()
+    await _unload(hass, config_entry)
 
 
 @pytest.mark.parametrize("ignore", [False, True])
@@ -189,11 +227,15 @@ async def test_startup_noise_option(
 
 class FakeSpool:
     pending_records = 0
+    enabled = True
+    load_failed = False
 
 
 @pytest.fixture
 def exporter() -> TimescaleExporter:
-    return TimescaleExporter(pool=None, excluded_domains=["automation"])
+    exporter = TimescaleExporter(pool=None, excluded_domains=["automation"])
+    exporter.state = WriterState.CONNECTED
+    return exporter
 
 
 @pytest.fixture
@@ -244,29 +286,65 @@ async def test_snapshot_has_one_row_per_included_entity(
         assert row.is_state_change is None
 
 
-async def test_stop_cancels_the_snapshot(
+async def test_snapshot_waits_for_the_spool_and_the_database(
+    hass: HomeAssistant,
+    exporter: TimescaleExporter,
+    tracker: LifecycleTracker,
+    spool: FakeSpool,
+) -> None:
+    """Live rows left by an earlier run must be written before their snapshot."""
+
+    def queued() -> int:
+        return sum(isinstance(i, StateChange) for i in exporter._queue)
+
+    hass.states.async_set("sensor.a", "1")
+    spool.pending_records = 1
+    tracker.async_start("1.2.3")
+    await asyncio.sleep(0.03)
+    assert queued() == 0
+
+    exporter.state = WriterState.STARTING
+    spool.pending_records = 0
+    await asyncio.sleep(0.03)
+    assert queued() == 0
+
+    exporter.state = WriterState.CONNECTED
+    async with asyncio.timeout(5):
+        await tracker._snapshot_task
+    assert queued() == 1
+    assert tracker.take_unqueued_snapshot() == []
+
+
+async def test_stop_hands_over_the_rest_of_the_snapshot(
     hass: HomeAssistant,
     exporter: TimescaleExporter,
     tracker: LifecycleTracker,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Nothing is queued once stop() has returned."""
+    """Nothing is queued once stop() has returned, and nothing is lost."""
     monkeypatch.setattr(lifecycle_module, "SNAPSHOT_CHUNK", 1)
     for i in range(50):
         hass.states.async_set(f"sensor.s{i}", str(i))
     tracker.async_start("1.2.3")
     await tracker.stop()
     size = exporter.queue_size
-    assert size < 50
     await asyncio.sleep(0.01)
     assert exporter.queue_size == size
+    queued = {i.entity_id for i in exporter._queue if isinstance(i, StateChange)}
+    rest = {i.entity_id for i in tracker.take_unqueued_snapshot()}
+    assert rest
+    assert queued.isdisjoint(rest)
+    assert len(queued | rest) == 50
 
 
-def _previous_run(conn: AsyncMock, event: str | None, last_state: datetime | None = None) -> None:
-    conn.fetchrow.return_value = (
-        None if event is None else {"time": LAST_EVENT_TIME, "event": event}
-    )
-    conn.fetchval.return_value = last_state
+def _run(run: str, last_event: str = "ha_started", **kwargs: Any) -> dict[str, Any]:
+    return {
+        "run": run,
+        "last_time": LAST_EVENT_TIME,
+        "last_event": last_event,
+        "next_start": None,
+        **kwargs,
+    }
 
 
 async def _check(tracker: LifecycleTracker, pool: MagicMock) -> None:
@@ -275,72 +353,78 @@ async def _check(tracker: LifecycleTracker, pool: MagicMock) -> None:
         await tracker._unclean_check_task
 
 
-@pytest.mark.parametrize("last_event", ["exporter_start", "ha_started", "unclean_shutdown"])
-async def test_unclean_shutdown_is_detected_once(
-    exporter: TimescaleExporter,
-    tracker: LifecycleTracker,
-    mock_pool: MagicMock,
-    mock_conn: AsyncMock,
-    last_event: str,
-) -> None:
-    last_state = LAST_EVENT_TIME + timedelta(hours=3)
-    _previous_run(mock_conn, last_event, last_state)
-    tracker.async_start("1.2.3")
-    await _check(tracker, mock_pool)
-    await _check(tracker, mock_pool)  # READY again, e.g. after a re-migration
-
-    unclean = [
+def _unclean(exporter: TimescaleExporter) -> list[LifecycleEvent]:
+    return [
         i
         for i in exporter._queue
         if isinstance(i, LifecycleEvent) and i.event == "unclean_shutdown"
     ]
-    assert [i.detail for i in unclean] == [
-        {
-            "last_event": last_event,
-            "last_event_time": LAST_EVENT_TIME.isoformat(),
-            "last_state_time": last_state.isoformat(),
-        }
-    ]
-    # Only what's from before this run counts.
-    assert mock_conn.fetchrow.await_args.args[1] == tracker.started_at
-    mock_conn.fetchval.assert_awaited_once_with(
-        LAST_STATE_BETWEEN_SQL, LAST_EVENT_TIME, tracker.started_at
-    )
 
 
-@pytest.mark.parametrize("last_event", ["ha_stop", "exporter_stop", None])
-async def test_clean_shutdown_or_first_run_records_nothing(
+async def test_unclean_shutdowns_are_recorded_once(
     exporter: TimescaleExporter,
     tracker: LifecycleTracker,
     mock_pool: MagicMock,
     mock_conn: AsyncMock,
-    last_event: str | None,
 ) -> None:
-    _previous_run(mock_conn, last_event)
+    """Every unreported run gets a row, bounded by the start of the run after it."""
+    last_state = LAST_EVENT_TIME + timedelta(hours=3)
+    next_start = LAST_EVENT_TIME + timedelta(hours=4)
+    mock_conn.fetch.return_value = [_run("a", next_start=next_start), _run("b", "exporter_start")]
+    mock_conn.fetchval.side_effect = [last_state, None]
     tracker.async_start("1.2.3")
     await _check(tracker, mock_pool)
-    assert "unclean_shutdown" not in _events(list(exporter._queue))
+    await _check(tracker, mock_pool)  # READY again, e.g. after a re-migration
+
+    mock_conn.fetch.assert_awaited_once_with(UNCLEAN_RUNS_SQL, tracker.run_id)
+    rows = _unclean(exporter)
+    assert [r.detail for r in rows] == [
+        {
+            "run": tracker.run_id,
+            "crashed_run": run,
+            "last_event": event,
+            "last_event_time": LAST_EVENT_TIME.isoformat(),
+            "last_state_time": state,
+        }
+        for run, event, state in (
+            ("a", "ha_started", last_state.isoformat()),
+            ("b", "exporter_start", None),
+        )
+    ]
+    assert rows[0].time != rows[1].time  # (time, event) is unique
+    assert [c.args for c in mock_conn.fetchval.await_args_list] == [
+        (LAST_STATE_BETWEEN_SQL, LAST_EVENT_TIME, next_start),
+        (LAST_STATE_BETWEEN_SQL, LAST_EVENT_TIME, tracker.started_at),
+    ]
 
 
 async def test_unclean_check_waits_for_the_spool(
     tracker: LifecycleTracker, spool: FakeSpool, mock_pool: MagicMock, mock_conn: AsyncMock
 ) -> None:
     """The previous run's stop markers may still be in the spool."""
-    _previous_run(mock_conn, "exporter_stop")
     tracker.spool_loaded.clear()
     tracker.async_start("1.2.3")
     await tracker.async_on_ready(mock_pool)
     await asyncio.sleep(0.03)
-    mock_conn.fetchrow.assert_not_awaited()
+    mock_conn.fetch.assert_not_awaited()
 
     spool.pending_records = 3
     tracker.spool_loaded.set()
     await asyncio.sleep(0.03)
-    mock_conn.fetchrow.assert_not_awaited()
+    mock_conn.fetch.assert_not_awaited()
 
     spool.pending_records = 0
     await _check(tracker, mock_pool)
-    mock_conn.fetchrow.assert_awaited_once()
+    mock_conn.fetch.assert_awaited_once()
+
+
+async def test_unclean_check_is_skipped_if_the_spool_is_unreadable(
+    tracker: LifecycleTracker, spool: FakeSpool, mock_pool: MagicMock, mock_conn: AsyncMock
+) -> None:
+    spool.load_failed = True
+    tracker.async_start("1.2.3")
+    await _check(tracker, mock_pool)
+    mock_conn.fetch.assert_not_awaited()
 
 
 async def test_unclean_check_is_retried(
@@ -349,13 +433,8 @@ async def test_unclean_check_is_retried(
     mock_pool: MagicMock,
     mock_conn: AsyncMock,
 ) -> None:
-    mock_conn.fetchrow.side_effect = [
-        OSError("connection lost"),
-        {"time": LAST_EVENT_TIME, "event": "ha_started"},
-    ]
+    mock_conn.fetch.side_effect = [OSError("connection lost"), [_run("a")]]
     mock_conn.fetchval.return_value = None
     tracker.async_start("1.2.3")
     await _check(tracker, mock_pool)
-    unclean = [i for i in exporter._queue if getattr(i, "event", None) == "unclean_shutdown"]
-    assert len(unclean) == 1
-    assert unclean[0].detail["last_state_time"] is None
+    assert len(_unclean(exporter)) == 1

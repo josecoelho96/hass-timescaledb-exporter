@@ -13,6 +13,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
+from homeassistant.util.hass_dict import HassKey
 import voluptuous as vol
 
 from .const import (
@@ -50,6 +51,9 @@ DROP_LEGACY_DATA_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_INCLUDE_AGGREGATES, default=False): cv.boolean}
 )
 
+
+# Shutdown sequences still running, by entry id (see _async_load_spool).
+DATA_SHUTDOWN_TASKS: HassKey[dict[str, set[asyncio.Task[None]]]] = HassKey(f"{DOMAIN}_shutdown")
 
 type TimescaleDBExporterConfigEntry = ConfigEntry[TimescaleExporterRuntimeData]
 
@@ -191,6 +195,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     #    on_unload callbacks run last-registered first, so registering this
     #    before the listener removes the listener before the writer drains.
     shutdown_task: asyncio.Task[None] | None = None
+    shutdown_tasks = hass.data.setdefault(DATA_SHUTDOWN_TASKS, {})
 
     async def _async_stop_writing() -> None:
         await lifecycle.stop()
@@ -199,6 +204,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         await supervisor.stop()
         lifecycle.async_record_stop()
         leftover = await exporter.stop()
+        # Last in the spool, so live rows for the same states are replayed first.
+        leftover += lifecycle.take_unqueued_snapshot()
         if leftover:
             await exporter.spool_leftovers(leftover)
         await supervisor.close()
@@ -209,6 +216,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
             shutdown_task = hass.async_create_task(
                 _async_stop_writing(), "timescaledb_exporter shutdown", eager_start=True
             )
+            running = shutdown_tasks.setdefault(entry.entry_id, set())
+            running.add(shutdown_task)
+            shutdown_task.add_done_callback(running.discard)
         await shutdown_task
 
     entry.async_on_unload(_async_shutdown)
@@ -245,8 +255,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
 
     # 4. Load the spool and connect, migrate and apply policies, in the
     #    background: setup doesn't wait for the disk or the database.
+    earlier_shutdowns = set(shutdown_tasks.get(entry.entry_id, ()))
     entry.async_create_background_task(
-        hass, _async_load_spool(spool, lifecycle), "timescaledb_exporter spool load"
+        hass,
+        _async_load_spool(spool, lifecycle, earlier_shutdowns),
+        "timescaledb_exporter spool load",
     )
     supervisor.start()
 
@@ -257,8 +270,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     return True
 
 
-async def _async_load_spool(spool: DiskSpool, lifecycle: LifecycleTracker) -> None:
-    """Scan the spool left by earlier runs; on failure, run without spooling."""
+async def _async_load_spool(
+    spool: DiskSpool,
+    lifecycle: LifecycleTracker,
+    earlier_shutdowns: set[asyncio.Task[None]],
+) -> None:
+    """Scan the spool left by earlier runs; on failure, run without spooling.
+
+    On a reload, Home Assistant waits only 10 s for the old run to shut down.
+    Let it finish first, or what it's still spooling would be missed.
+    """
+    if earlier_shutdowns:
+        await asyncio.wait(earlier_shutdowns)
     try:
         await spool.load()
     except OSError:

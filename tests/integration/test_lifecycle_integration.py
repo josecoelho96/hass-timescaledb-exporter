@@ -136,12 +136,30 @@ async def test_unclean_shutdown_detection(
     hass: HomeAssistant, migrated: asyncpg.Pool, entry: MockConfigEntry
 ) -> None:
     """A run without a stop marker is reported once, by the next run."""
-    crash = datetime.now(UTC) - timedelta(minutes=30)
+    now = datetime.now(UTC)
+    crash = now - timedelta(minutes=30)
     started = crash - timedelta(hours=2)
     await migrated.execute(
-        "INSERT INTO ha_lifecycle (time, event) VALUES ($1, 'exporter_start'), ($2, 'ha_started')",
+        """
+        INSERT INTO ha_lifecycle (time, event, detail) VALUES
+            -- crashed, and the run after it ended before checking
+            ($1, 'exporter_start', '{"run": "crashed", "spool": true}'),
+            ($2, 'ha_started', '{"run": "crashed"}'),
+            ($3, 'exporter_start', '{"run": "short", "spool": true}'),
+            ($4, 'exporter_stop', '{"run": "short"}'),
+            -- ended cleanly, with the clock ahead of this run's
+            ($5, 'exporter_start', '{"run": "ahead", "spool": true}'),
+            ($6, 'exporter_stop', '{"run": "ahead"}'),
+            -- no spool: a missing stop marker proves nothing
+            ($7, 'exporter_start', '{"run": "no_spool", "spool": false}')
+        """,
         started - timedelta(seconds=10),
         started,
+        now - timedelta(minutes=20),
+        now - timedelta(minutes=19),
+        now - timedelta(minutes=10),
+        now + timedelta(minutes=10),
+        now - timedelta(minutes=15),
     )
     await migrated.execute(
         "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.x', '1')", crash
@@ -155,6 +173,8 @@ async def test_unclean_shutdown_detection(
     )
     assert [r["detail"] for r in details] == [
         {
+            "run": entry.runtime_data.lifecycle.run_id,
+            "crashed_run": "crashed",
             "last_event": "ha_started",
             "last_event_time": started.isoformat(),
             "last_state_time": crash.isoformat(),
@@ -167,7 +187,7 @@ async def test_unclean_shutdown_detection(
     await _unload(hass, entry)
     events = await _events(migrated)
     assert events.count("unclean_shutdown") == 1
-    assert events[-1] == "exporter_stop"
+    assert events.count("exporter_stop") == 4
 
 
 async def test_shutdown_with_db_down_is_not_unclean(
@@ -255,3 +275,47 @@ async def test_db_outage_is_recorded_after_reconnecting(
         )
         == 100
     )
+
+
+async def test_reload_with_db_down_keeps_the_live_rows(
+    hass: HomeAssistant,
+    migrated: asyncpg.Pool,
+    entry: MockConfigEntry,
+    proxy: OutageProxy,
+) -> None:
+    """The new run's snapshot must not replace live rows waiting in the spool."""
+    await _start(hass, entry)
+    proxy.cut()
+    hass.states.async_set("sensor.x", "1", {"a": 1})
+    hass.states.async_set("sensor.x", "1", {"a": 2})
+    await _unload(hass, entry)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    proxy.restore()
+    async with asyncio.timeout(60):
+        await entry.runtime_data.lifecycle._snapshot_task
+    await entry.runtime_data.exporter.flush()
+    rows = await migrated.fetch(
+        "SELECT origin, is_state_change FROM ha_states WHERE entity_id = 'sensor.x' ORDER BY time"
+    )
+    assert [tuple(r) for r in rows] == [("live", True), ("live", False)]
+    await _unload(hass, entry)
+    assert "unclean_shutdown" not in await _events(migrated)
+
+
+async def test_old_snapshot_states_reach_the_aggregates(
+    hass: HomeAssistant, migrated: asyncpg.Pool, entry: MockConfigEntry
+) -> None:
+    """The refresh policies don't look back far enough for a state from days ago."""
+    old = datetime.now(UTC) - timedelta(days=10)
+    hass.states.async_set("sensor.old", "5", timestamp=old.timestamp())
+    await _start(hass, entry)
+
+    async def aggregated() -> bool:
+        return bool(
+            await migrated.fetchval(
+                "SELECT count(*) FROM ha_states_daily WHERE entity_id = 'sensor.old'"
+            )
+        )
+
+    await _wait_for(aggregated)
+    await _unload(hass, entry)
