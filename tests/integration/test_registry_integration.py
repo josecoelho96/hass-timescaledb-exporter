@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 import asyncpg
 from homeassistant.core import HomeAssistant
@@ -11,10 +13,11 @@ from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.timescaledb_exporter.const import DOMAIN
+from custom_components.timescaledb_exporter.const import DOMAIN, Origin
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 from custom_components.timescaledb_exporter.db.writer import (
     EntityRename,
+    LifecycleEvent,
     StateChange,
     TimescaleExporter,
 )
@@ -112,6 +115,49 @@ async def test_history_excludes_a_reused_id(migrated: asyncpg.Pool) -> None:
     assert await values(migrated, "b") == [1, 2]
 
 
+async def test_history_of_a_reused_id_starts_at_the_reuse(migrated: asyncpg.Pool) -> None:
+    """a -> b, then a new entity takes a, which is later renamed to c."""
+    await write(migrated, state(0, "a", 1), rename(1, "a", "b"), state(2, "a", 99))
+    assert await values(migrated, "a") == [99]
+    await write(migrated, rename(3, "a", "c", "new"), state(4, "c", 100))
+    assert await values(migrated, "c") == [99, 100]
+    assert await values(migrated, "b") == [1]
+
+
+async def test_history_with_a_rename_recorded_twice(migrated: asyncpg.Pool) -> None:
+    await write(
+        migrated,
+        state(0, "a", 1),
+        rename(1, "a", "b"),
+        state(1, "b", 2),
+        rename(2, "a", "b"),
+        state(3, "b", 3),
+    )
+    assert 1 in await values(migrated, "b")  # not cut off by the first of the two
+
+
+async def test_aggregates_across_a_rename(migrated: asyncpg.Pool) -> None:
+    """The README's query for the aggregates returns every sample of the rename's hour."""
+    await write(
+        migrated,
+        *(state(m / 60, "a", 10) for m in range(0, 40, 10)),
+        rename(40 / 60, "a", "b"),
+        *(state(m / 60, "b", 20) for m in range(40, 120, 10)),
+    )
+    for cagg in ("ha_states_5min", "ha_states_hourly"):
+        await migrated.execute(f"CALL refresh_continuous_aggregate('{cagg}', NULL, NULL)")
+    readme = (Path(__file__).parents[2] / "README.md").read_text()
+    query = readme.split("-- Hourly averages of an entity across renames")[1].split("```")[0]
+    query = query.replace("sensor.living_room_temperature", "sensor.b").replace(
+        "NOW() - INTERVAL '30 days'", "'2025-12-01'"
+    )
+    rows = await migrated.fetch(query)
+    assert [(r["bucket"], round(r["avg_value"], 2)) for r in rows] == [
+        (at(0), round((4 * 10 + 2 * 20) / 6, 2)),
+        (at(1), 20),
+    ]
+
+
 async def test_history_resolves_a_cycle(migrated: asyncpg.Pool) -> None:
     """a -> b -> a."""
     await write(
@@ -190,6 +236,7 @@ async def test_registry_sync_and_offline_rename(
 
     async def run_until_synced(entity_id: str) -> None:
         sync = RegistrySync(hass, entry, exporter, debounce=0.05, rename_poll=0.05)
+        unsub = sync.async_setup_listeners()
         await sync.async_on_ready(migrated)
         async with asyncio.timeout(10):
             while not await migrated.fetchval(  # noqa: ASYNC110 - polling the DB
@@ -198,6 +245,7 @@ async def test_registry_sync_and_offline_rename(
             ):
                 await asyncio.sleep(0.05)
         await sync.stop()
+        unsub()
         await exporter.flush()
 
     await run_until_synced("sensor.a")
@@ -218,10 +266,10 @@ async def test_registry_sync_and_offline_rename(
     # Nothing left to detect; a removal is marked and then not reported
     sync = RegistrySync(hass, entry, exporter)
     sync._pool = migrated
-    await sync.async_detect_offline_renames(at(1))
+    unsub = sync.async_setup_listeners()
+    await sync.async_detect_offline_renames()
     assert exporter.queue_size == 0
 
-    unsub = sync.async_setup_listeners()
     entities.async_remove("sensor.b")
     await hass.async_block_till_done()
     await sync._sync_pending()
@@ -229,3 +277,171 @@ async def test_registry_sync_and_offline_rename(
     assert await migrated.fetchval(
         "SELECT removed_at IS NOT NULL FROM ha_entity_metadata WHERE entity_id = 'sensor.b'"
     )
+
+
+class Runs:
+    """Runs of the exporter against one registry and database."""
+
+    def __init__(self, hass: HomeAssistant, pool: asyncpg.Pool) -> None:
+        self.hass = hass
+        self.pool = pool
+        self.entry = MockConfigEntry(domain=DOMAIN)
+        self.entry.add_to_hass(hass)
+        self.entities = er.async_get(hass)
+
+    def create(self, unique_id: str, name: str) -> None:
+        self.entities.async_get_or_create("sensor", "test", unique_id, suggested_object_id=name)
+
+    async def rename(self, old: str, new: str) -> None:
+        self.entities.async_update_entity(f"sensor.{old}", new_entity_id=f"sensor.{new}")
+        await self.hass.async_block_till_done()
+
+    async def value(self, name: str, value: float, origin: Origin = Origin.LIVE) -> None:
+        now = datetime.now(UTC)
+        await write(
+            self.pool, StateChange(now, f"sensor.{name}", str(value), value, {}, None, True, origin)
+        )
+
+    def start(self) -> None:
+        self.exporter = TimescaleExporter(self.pool)
+        self.sync = RegistrySync(self.hass, self.entry, self.exporter)
+        self.unsub = self.sync.async_setup_listeners()
+
+    async def ready(self) -> None:
+        self.sync._pool = self.pool
+        await self.exporter.flush()
+        await self.sync.async_detect_offline_renames()
+        await self.exporter.flush()
+        await self.sync._sync_all()
+
+    async def stop(self) -> None:
+        """Stop before the debounced sync."""
+        self.unsub()
+        self.exporter.enqueue(LifecycleEvent(datetime.now(UTC), "exporter_stop", "test", {}))
+        await self.exporter.flush()
+
+    async def recorded(self) -> list[tuple[str, str]]:
+        rows = await self.pool.fetch("SELECT * FROM ha_entity_renames ORDER BY time, id")
+        return [(r["old_entity_id"].split(".")[1], r["new_entity_id"].split(".")[1]) for r in rows]
+
+
+@pytest.fixture
+def runs(hass: HomeAssistant, migrated: asyncpg.Pool) -> Runs:
+    return Runs(hass, migrated)
+
+
+async def test_states_before_ready_belong_to_an_offline_rename(runs: Runs) -> None:
+    """So do states from before the start, which the startup snapshot records."""
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    await runs.value("a", 1)
+    await runs.stop()
+    await runs.rename("a", "b")
+    await runs.value("b", 2, Origin.SNAPSHOT)  # set before this run started
+    runs.start()
+    await runs.value("b", 3)  # the database isn't ready yet
+    await runs.ready()
+    await runs.value("b", 4)
+    assert await values(runs.pool, "b") == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("live", ["c", "a"])
+async def test_offline_rename_then_live_rename_before_the_diff(runs: Runs, live: str) -> None:
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    await runs.value("a", 1)
+    await runs.stop()
+    await runs.rename("a", "b")
+    runs.start()
+    await runs.value("b", 2)
+    await runs.rename("b", live)
+    await runs.value(live, 3)
+    await runs.ready()
+    assert await runs.recorded() == [("a", "b"), ("b", live)]
+    assert await values(runs.pool, live) == [1, 2, 3]
+
+
+async def test_restart_right_after_an_id_changes_hands(runs: Runs) -> None:
+    """The target's row still has its previous owner's unique id at the next start."""
+    runs.create("old", "a")
+    runs.create("new", "x")
+    runs.start()
+    await runs.ready()
+    await runs.value("a", 1)
+    await runs.value("x", 10)
+    await runs.rename("a", "a_old")
+    await runs.rename("x", "a")
+    await runs.value("a_old", 2)
+    await runs.value("a", 20)
+    await runs.stop()
+    runs.start()
+    await runs.ready()
+    assert await runs.recorded() == [("a", "a_old"), ("x", "a")]
+    assert await values(runs.pool, "a_old") == [1, 2]
+    assert await values(runs.pool, "a") == [10, 20]
+
+
+async def test_offline_rename_after_an_unsynced_live_one(runs: Runs) -> None:
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    await runs.value("a", 1)
+    await runs.rename("a", "b")
+    await runs.stop()
+    await runs.rename("b", "c")
+    for _ in range(2):  # and it's recorded once
+        runs.start()
+        await runs.ready()
+        await runs.stop()
+    assert await runs.recorded() == [("a", "b"), ("b", "c")]
+    assert await values(runs.pool, "c") == [1]
+
+
+async def test_full_sync_marks_unseen_removals(runs: Runs) -> None:
+    runs.create("uid", "a")
+    runs.create("kept", "kept")
+    runs.start()
+    await runs.ready()
+    await runs.stop()
+    runs.entities.async_remove("sensor.a")
+    await runs.rename("kept", "moved")
+    runs.start()
+    await runs.ready()
+    rows = await runs.pool.fetch("SELECT entity_id, removed_at, renamed_to FROM ha_entity_metadata")
+    assert {r["entity_id"] for r in rows if r["removed_at"]} == {"sensor.a"}
+    await runs.stop()
+
+    # Registered again under another id: not a rename
+    runs.entities.deleted_entities.clear()
+    runs.create("uid", "again")
+    runs.start()
+    await runs.ready()
+    assert await runs.recorded() == [("kept", "moved")]
+
+
+async def test_sync_restores_a_renamed_to_it_cleared(runs: Runs) -> None:
+    """The rename is written between building the sync's rows and running it."""
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    stale = runs.sync._registry_rows(None)
+    await runs.rename("a", "b")
+    await runs.exporter.flush()
+    with patch.object(runs.sync, "_registry_rows", return_value=stale):
+        await runs.sync._sync_pending()
+    assert (await renamed_to(runs.pool))["sensor.a"] == "sensor.b"
+
+
+async def test_seen_dates_start_with_the_first_state(runs: Runs) -> None:
+    runs.create("uid", "a")
+    runs.start()
+    await runs.ready()
+    seen = "SELECT first_seen, last_seen FROM ha_entity_metadata WHERE entity_id = 'sensor.a'"
+    assert tuple(await runs.pool.fetchrow(seen)) == (None, None)
+    await runs.value("a", 1)
+    first, last = await runs.pool.fetchrow(seen)
+    assert first is not None and first == last
+    await runs.value("a", 2)
+    assert (await runs.pool.fetchrow(seen))["first_seen"] == first

@@ -11,6 +11,7 @@ import asyncpg
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -19,10 +20,16 @@ from custom_components.timescaledb_exporter.const import (
     SupervisorState,
     WriterState,
 )
-from custom_components.timescaledb_exporter.db.sql import WRITE_STATES_SQL
+from custom_components.timescaledb_exporter.db.sql import (
+    SELECT_REGISTRY_IDS_SQL,
+    UPSERT_REGISTRY_METADATA_SQL,
+    WRITE_STATES_SQL,
+)
+from custom_components.timescaledb_exporter.db.writer import EntityRename, TimescaleExporter
 from custom_components.timescaledb_exporter.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.timescaledb_exporter.spool import DiskSpool
 
 CONNECTION = "custom_components.timescaledb_exporter.db.connection"
 WRITER = "custom_components.timescaledb_exporter.db.writer"
@@ -613,3 +620,67 @@ async def test_diagnostics_without_pool(
     assert diag["pool"] is None
     assert "not connected" in diag["database"]["error"]
     assert diag["config_entry"]["password"] == "**REDACTED**"
+
+
+# ── Entity registry (WP7) ────────────────────────────────────────────────────
+
+
+async def test_registry_sync_is_wired(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_conn: AsyncMock
+) -> None:
+    """READY syncs the registry, and a rename is queued."""
+    entities = er.async_get(hass)
+    entities.async_get_or_create("sensor", "test", "uid", suggested_object_id="a")
+    with patch.object(
+        TimescaleExporter, "enqueue", autospec=True, side_effect=TimescaleExporter.enqueue
+    ) as enqueue:
+        await _setup(hass, config_entry)
+        await _wait_for(
+            lambda: any(
+                c.args[0] == UPSERT_REGISTRY_METADATA_SQL for c in mock_conn.execute.await_args_list
+            )
+        )
+        entities.async_update_entity("sensor.a", new_entity_id="sensor.b")
+        await hass.async_block_till_done()
+    renames = [c.args[1] for c in enqueue.call_args_list if isinstance(c.args[1], EntityRename)]
+    assert [(r.old, r.new) for r in renames] == [("sensor.a", "sensor.b")]
+
+
+async def test_registry_sync_stops_before_the_pool_closes(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
+) -> None:
+    await _setup(hass, config_entry)
+    async with asyncio.timeout(5):
+        await config_entry.runtime_data.supervisor.wait_ready()
+    name = "timescaledb_exporter registry sync"
+
+    def running() -> bool:
+        return any(t.get_name() == name for t in asyncio.all_tasks())
+
+    await _wait_for(running)
+    at_close: list[bool] = []
+    mock_pool.close.side_effect = lambda: at_close.append(running())
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    assert at_close == [False]
+
+
+async def test_registry_diff_waits_for_the_spool_load(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_conn: AsyncMock
+) -> None:
+    release = asyncio.Event()
+
+    async def load(self: DiskSpool) -> None:
+        await release.wait()
+
+    def diffed() -> bool:
+        return any(c.args[0] == SELECT_REGISTRY_IDS_SQL for c in mock_conn.fetch.await_args_list)
+
+    with patch.object(DiskSpool, "load", load):
+        await _setup(hass, config_entry)
+        async with asyncio.timeout(5):
+            await config_entry.runtime_data.supervisor.wait_ready()
+        await asyncio.sleep(0.05)
+        assert not diffed()
+        release.set()
+        await _wait_for(diffed)

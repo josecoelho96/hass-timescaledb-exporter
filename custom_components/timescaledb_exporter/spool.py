@@ -349,9 +349,9 @@ class DiskSpool:
                 total -= len(lines[skipped])
                 skipped += 1
             if skipped:
-                markers = [line for line in lines[:skipped] if _is_marker(line)]
-                skipped -= len(markers)
-                lines = markers + lines[skipped + len(markers) :]
+                kept = [line for line in lines[:skipped] if _must_keep(line)]
+                lines = kept + lines[skipped:]
+                skipped -= len(kept)
                 self._count_dropped(skipped)
                 _LOGGER.warning(
                     "TimescaleDB spool cap (%d MiB) is smaller than one batch; dropped the "
@@ -374,16 +374,17 @@ class DiskSpool:
     def _make_room(self, incoming: int, max_bytes: int) -> list[bytes]:
         """Delete the oldest segments until ``incoming`` bytes fit under the cap.
 
-        Returns the lifecycle markers they held, to be written again: there are
-        only a few, and a lost stop marker would look like a crash.
+        Returns the lifecycle markers and renames they held, to be written again:
+        there are only a few, a lost stop marker would look like a crash, and a lost
+        rename would cut off an entity's history.
         """
-        markers: list[bytes] = []
+        kept: list[bytes] = []
         while self._segments and self.size_bytes + incoming > max_bytes:
             seg = self._segments.pop(0)
             if self._active is seg:
                 self._active = None
-            found = self._read_markers(seg)
-            markers += found
+            found = self._read_kept(seg)
+            kept += found
             dropped = seg.records - len(found)
             _remove_quietly(seg.path)
             self._count_dropped(dropped)
@@ -393,12 +394,12 @@ class DiskSpool:
                 max_bytes // 1048576,
                 dropped,
             )
-        return markers
+        return kept
 
-    def _read_markers(self, seg: SpoolSegment) -> list[bytes]:
+    def _read_kept(self, seg: SpoolSegment) -> list[bytes]:
         try:
             with open(seg.path, "rb") as f:
-                return [line for line in f if _is_marker(line)]
+                return [line for line in f if _must_keep(line)]
         except OSError as err:
             _LOGGER.warning("Can't read spool segment %s: %r", seg.path, err)
             self.lost_records = True
@@ -510,14 +511,14 @@ class DiskSpool:
             self.dropped_records += count
 
 
-def _is_marker(line: bytes) -> bool:
-    """Return True if a spool line is a valid lifecycle marker."""
+def _must_keep(line: bytes) -> bool:
+    """Return True if a spool line is a valid lifecycle marker or entity rename."""
     if not line.endswith(b"\n") or b'"k"' not in line[:8]:
         return False
     if b'"' + KIND_STATE.encode() + b'"' in line[:12]:
         return False  # the usual case: no need to parse it
     try:
-        return isinstance(decode_item(line.decode("utf-8")), LifecycleEvent)
+        return isinstance(decode_item(line.decode("utf-8")), LifecycleEvent | EntityRename)
     except (ValueError, KeyError, TypeError):
         return False
 

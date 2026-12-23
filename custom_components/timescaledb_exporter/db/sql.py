@@ -58,6 +58,7 @@ ON CONFLICT (entity_id) DO UPDATE SET
     unit_of_measurement = EXCLUDED.unit_of_measurement,
     device_class        = EXCLUDED.device_class,
     is_numeric          = EXCLUDED.is_numeric OR m.is_numeric,
+    first_seen          = COALESCE(m.first_seen, EXCLUDED.first_seen),
     last_seen           = NOW()
 """
 
@@ -306,10 +307,70 @@ WHERE m.entity_id = l.entity_id
 
 # ── Entity registry sync (WP7, registry.py) ─────────────────────────────────
 
+# The entity_id each registry entry had when the previous run ended. The renames of
+# this run ($1-$3: time, old id, new id) don't count, even if already written.
+#
+# The stored row of an entity says where it was, unless the rename log says it was
+# renamed away from there: after a rename, the new id's row gets its unique_id only
+# with the next sync, and may hold that of the id's previous owner until then. In
+# that case the entity's latest rename counts.
 SELECT_REGISTRY_IDS_SQL = """
-SELECT entity_id, platform, unique_id
-FROM ha_entity_metadata
-WHERE unique_id IS NOT NULL AND renamed_to IS NULL AND removed_at IS NULL
+WITH earlier AS (
+    SELECT r.id, r.time, r.old_entity_id, r.new_entity_id, r.platform, r.unique_id,
+           split_part(r.new_entity_id, '.', 1) AS domain
+    FROM ha_entity_renames AS r
+    WHERE NOT EXISTS (
+        SELECT 1 FROM unnest($1::timestamptz[], $2::text[], $3::text[]) AS own(time, old, new)
+        WHERE own.time = r.time AND own.old = r.old_entity_id AND own.new = r.new_entity_id
+    )
+),
+latest AS (
+    SELECT DISTINCT ON (domain, platform, unique_id)
+           new_entity_id AS entity_id, domain, platform, unique_id
+    FROM earlier
+    WHERE unique_id IS NOT NULL
+    ORDER BY domain, platform, unique_id, time DESC, id DESC
+),
+stored AS (
+    SELECT m.entity_id, m.domain, m.platform, m.unique_id
+    FROM ha_entity_metadata AS m
+    WHERE m.unique_id IS NOT NULL AND m.removed_at IS NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM earlier AS r
+          JOIN latest AS l USING (domain, platform, unique_id)
+          WHERE r.old_entity_id = m.entity_id AND l.entity_id <> m.entity_id
+            AND (r.platform, r.unique_id) = (m.platform, m.unique_id)
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM earlier AS r
+          WHERE r.old_entity_id = m.entity_id AND r.new_entity_id = m.renamed_to
+            AND r.unique_id IS NULL
+      )
+)
+SELECT entity_id, platform, unique_id FROM stored
+UNION ALL
+SELECT l.entity_id, l.platform, l.unique_id
+FROM latest AS l
+WHERE NOT EXISTS (
+        SELECT 1 FROM stored AS s
+        WHERE (s.domain, s.platform, s.unique_id) = (l.domain, l.platform, l.unique_id)
+    )
+  AND NOT EXISTS (
+        SELECT 1 FROM ha_entity_metadata AS m
+        WHERE m.entity_id = l.entity_id AND m.unique_id = l.unique_id
+          AND m.removed_at IS NOT NULL
+    )
+"""
+
+# The last marker of the runs before $1, and the last rename not in $2-$4 (the
+# renames of this run, as above).
+LAST_RUN_END_SQL = """
+SELECT (SELECT max(time) FROM ha_lifecycle WHERE time < $1) AS last_event,
+       (SELECT max(r.time) FROM ha_entity_renames AS r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM unnest($2::timestamptz[], $3::text[], $4::text[]) AS own(time, old, new)
+            WHERE own.time = r.time AND own.old = r.old_entity_id AND own.new = r.new_entity_id
+        )) AS last_rename
 """
 
 # Only the registry columns: the state-derived ones belong to UPSERT_METADATA_SQL.
@@ -345,6 +406,42 @@ UPDATE ha_entity_metadata AS m
 SET removed_at = t.removed_at
 FROM unnest($1::text[], $2::timestamptz[]) AS t(entity_id, removed_at)
 WHERE m.entity_id = t.entity_id
+"""
+
+# Removals nobody saw: rows whose registry entry is gone. $1-$3: domain, platform and
+# unique id of every entry. Not matched by entity_id, since a rename may still be on
+# its way to the database.
+MARK_MISSING_REMOVED_SQL = """
+UPDATE ha_entity_metadata AS m
+SET removed_at = $4::timestamptz
+WHERE m.unique_id IS NOT NULL AND m.renamed_to IS NULL AND m.removed_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM unnest($1::text[], $2::text[], $3::text[]) AS t(domain, platform, unique_id)
+      WHERE t.domain = m.domain AND t.platform = m.platform AND t.unique_id = m.unique_id
+  )
+"""
+
+# Set renamed_to where it's missing: a sync can clear it if its rows were built just
+# before the rename, and a rename can be written before the old id has a row.
+# $1: the entity_ids in the registry now.
+RESTORE_RENAMED_TO_SQL = """
+UPDATE ha_entity_metadata AS m
+SET renamed_to = l.renamed_to
+FROM (
+    SELECT DISTINCT ON (entity_id) entity_id, renamed_to, platform, unique_id
+    FROM (
+        SELECT old_entity_id AS entity_id, time, new_entity_id AS renamed_to, platform, unique_id
+        FROM ha_entity_renames
+        UNION ALL
+        SELECT new_entity_id, time, NULL, platform, unique_id FROM ha_entity_renames
+    ) AS touched
+    ORDER BY entity_id, time DESC, renamed_to NULLS FIRST
+) AS l
+WHERE m.entity_id = l.entity_id AND l.renamed_to IS NOT NULL
+  AND m.renamed_to IS NULL AND m.removed_at IS NULL
+  AND (m.unique_id IS NULL OR l.unique_id IS NULL
+       OR (m.platform, m.unique_id) IS NOT DISTINCT FROM (l.platform, l.unique_id))
+  AND m.entity_id <> ALL($1::text[])
 """
 
 # ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────

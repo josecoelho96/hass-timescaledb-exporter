@@ -906,19 +906,22 @@ async def test_mixed_segment_is_replayed_without_refresh_for_old_markers(tmp_pat
     assert db.refreshes == []
 
 
-async def test_cap_keeps_lifecycle_markers(tmp_path: Path) -> None:
-    """A stop marker lost to the cap would make its run look like a crash."""
+@pytest.mark.parametrize("item", [LIFECYCLE, RENAME])
+async def test_cap_keeps_markers_and_renames(
+    tmp_path: Path, item: LifecycleEvent | EntityRename
+) -> None:
+    """A lost stop marker would look like a crash; a lost rename cuts off history."""
     line_size = len(encode_item(sc(1)))
     spool = make_spool(tmp_path, max_bytes=line_size * 6)
-    await spool.append([LIFECYCLE, sc(0)])
+    await spool.append([item, sc(0)])
     for i in range(1, 30):
         assert await spool.append([sc(i)]) == 1
-    assert await spool.append([LIFECYCLE, *(sc(i) for i in range(30, 45))]) == 16
+    assert await spool.append([item, *(sc(i) for i in range(30, 45))]) == 16
     items = []
     while segment := await spool.oldest_segment():
         items += await spool.read_segment(segment)
         await spool.delete_segment(segment)
-    assert items.count(LIFECYCLE) == 2
+    assert items.count(item) == 2
     assert len(items) + spool.dropped_records == 47
     assert not spool.lost_records
 

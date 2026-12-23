@@ -395,8 +395,10 @@ class TimescaleExporter:
         """Add an item to the write queue.
 
         When the queue is full, the oldest item not being written is dropped to
-        make room. Returns False only if nothing could be dropped (every queued
-        item is being written), in which case ``item`` itself is dropped.
+        make room, but no rename as long as there is anything else: without it, the
+        new id's history would stay cut off from the old one's. Returns False only
+        if nothing could be dropped (every queued item is being written), in which
+        case ``item`` itself is dropped.
         """
         size = len(self._queue)
         if size >= self._max_queue_size:
@@ -406,6 +408,14 @@ class TimescaleExporter:
             if index >= size:
                 _LOGGER.debug("Write queue full; dropped %s", _describe(item))
                 return False
+            index = next(
+                (
+                    i
+                    for i, queued in enumerate(islice(self._queue, index, None), index)
+                    if not isinstance(queued, EntityRename)
+                ),
+                index,
+            )
             dropped = self._queue[index]
             del self._queue[index]
             size -= 1
@@ -1108,6 +1118,8 @@ class TimescaleExporter:
         if not updates:
             return
 
+        # Lock the rows in the same order as the registry sync, or the two can deadlock.
+        updates = dict(sorted(updates.items()))
         entity_ids = [sanitize_text(e) for e in updates]
         domains = [sanitize_text(e.split(".", 1)[0]) for e in updates]
         columns = list(zip(*updates.values(), strict=True))

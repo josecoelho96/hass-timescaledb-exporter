@@ -58,7 +58,9 @@ async def async_get_config_entry_diagnostics(
             db_info["compression_stats"] = [dict(r) for r in rows]
 
             # Entity count
-            row = await conn.fetchrow("SELECT COUNT(*) AS count FROM ha_entity_metadata")
+            row = await conn.fetchrow(
+                "SELECT COUNT(*) AS count FROM ha_entity_metadata WHERE last_seen IS NOT NULL"
+            )
             db_info["tracked_entities"] = row["count"] if row else 0
 
     except Exception as err:

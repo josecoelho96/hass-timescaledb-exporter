@@ -634,9 +634,10 @@ async def cmd_seed(args: argparse.Namespace) -> int:
                 "WHERE time > now() - interval '1 hour' LIMIT 25"
             )
             await conn.execute(
-                "INSERT INTO ha_entity_metadata (entity_id, domain, is_numeric) "
+                "INSERT INTO ha_entity_metadata "
+                "(entity_id, domain, is_numeric, first_seen, last_seen) "
                 "SELECT DISTINCT entity_id, split_part(entity_id, '.', 1), "
-                "entity_id LIKE 'sensor.%' FROM ha_states ON CONFLICT DO NOTHING"
+                "entity_id LIKE 'sensor.%', now(), now() FROM ha_states ON CONFLICT DO NOTHING"
             )
             for cagg in CAGG_ORDER:
                 if await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", cagg):

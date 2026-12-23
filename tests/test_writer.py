@@ -284,6 +284,19 @@ class TestQueue:
             BASE_TIME + timedelta(seconds=2),
         ]
 
+    def test_full_queue_keeps_renames(self) -> None:
+        exporter = TimescaleExporter(pool=None, max_queue_size=2)
+        rename = EntityRename(BASE_TIME, "sensor.a", "sensor.b", None, None, "event")
+        exporter.enqueue(rename)
+        for i in range(3):
+            assert exporter.enqueue(make_sc(seq=i))
+        assert exporter._queue[0] is rename
+        assert exporter._queue[1].time == BASE_TIME + timedelta(seconds=2)
+
+        exporter.enqueue(rename)  # with nothing else to drop, the size limit still holds
+        exporter.enqueue(make_sc(seq=3))
+        assert exporter.queue_size == 2
+
     def test_full_queue_keeps_the_batch_being_written(self) -> None:
         exporter = TimescaleExporter(pool=None, max_queue_size=3)
         items = [make_sc(seq=i) for i in range(3)]
@@ -782,12 +795,13 @@ class TestMetadata:
 
         assert len(db.metadata) == 1
         entity_ids, domains, names, units, classes, numeric = db.metadata[0]
-        assert entity_ids == ["sensor.a", "binary_sensor.b"]  # unavailable skipped
-        assert domains == ["sensor", "binary_sensor"]
-        assert names == ["Temp", None]
-        assert units == ["K", None]  # the latest row wins
-        assert classes == ["temperature", None]
-        assert numeric == [True, False]
+        # Sorted, like the registry sync; unavailable skipped
+        assert entity_ids == ["binary_sensor.b", "sensor.a"]
+        assert domains == ["binary_sensor", "sensor"]
+        assert names == [None, "Temp"]
+        assert units == [None, "K"]  # the latest row wins
+        assert classes == [None, "temperature"]
+        assert numeric == [False, True]
 
     async def test_cache_throttles_writes(self, db: FakeDB) -> None:
         exporter = TimescaleExporter(pool=db.pool)
