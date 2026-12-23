@@ -44,7 +44,13 @@ from ..const import (
 )
 from .aggregates import refresh_aggregates
 from .serialize import json_dumps, sanitize_text, serialize_attributes
-from .sql import INSERT_DEAD_LETTER_SQL, UPSERT_METADATA_SQL, WRITE_STATES_SQL
+from .sql import (
+    INSERT_DEAD_LETTER_SQL,
+    INSERT_LIFECYCLE_SQL,
+    INSERT_RENAMES_SQL,
+    UPSERT_METADATA_SQL,
+    WRITE_STATES_SQL,
+)
 
 if TYPE_CHECKING:
     from ..spool import DiskSpool, SpoolSegment
@@ -125,8 +131,47 @@ class StateChange:
     origin: Origin = Origin.LIVE
 
 
-# WP6 adds more item types (for example lifecycle markers).
-type QueueItem = StateChange
+@dataclass(frozen=True, slots=True)
+class LifecycleEvent:
+    """A Home Assistant or exporter lifecycle marker (a row of ha_lifecycle)."""
+
+    time: datetime
+    event: str
+    ha_version: str | None = None
+    detail: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EntityRename:
+    """An entity_id change (a row of ha_entity_renames)."""
+
+    time: datetime
+    old: str
+    new: str
+    unique_id: str | None
+    platform: str | None
+    source: str  # 'event' | 'registry_diff'
+
+
+type QueueItem = StateChange | LifecycleEvent | EntityRename
+
+
+def _item_entity_id(item: QueueItem) -> str | None:
+    """Return the entity an item is about (the old id of a rename), if any."""
+    if isinstance(item, StateChange):
+        return item.entity_id
+    if isinstance(item, EntityRename):
+        return item.old
+    return None
+
+
+def _describe(item: QueueItem) -> str:
+    """Describe an item for log messages."""
+    if isinstance(item, StateChange):
+        return f"state change for {item.entity_id}"
+    if isinstance(item, EntityRename):
+        return f"rename of {item.old} to {item.new}"
+    return f"lifecycle event {item.event}"
 
 
 @dataclass
@@ -180,12 +225,13 @@ def _safe_text(value: str | None) -> str | None:
     return value.replace("\x00", "").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _dead_letter_payload(row: StateChange) -> str:
+def _dead_letter_payload(row: QueueItem) -> str:
     """Return a JSON description of ``row`` that always fits a TEXT column."""
     try:
         data = asdict(row)
         data["time"] = row.time.isoformat()
-        data["origin"] = str(row.origin)
+        if isinstance(row, StateChange):
+            data["origin"] = str(row.origin)
         payload = json_dumps(data)
     except Exception:
         payload = repr(row)
@@ -346,7 +392,7 @@ class TimescaleExporter:
             # The batch being written is at the head; drop the oldest item after it.
             index = len(self._pending)
             if index >= size:
-                _LOGGER.debug("Write queue full; dropped state change for %s", item.entity_id)
+                _LOGGER.debug("Write queue full; dropped %s", _describe(item))
                 return False
             dropped = self._queue[index]
             del self._queue[index]
@@ -357,10 +403,10 @@ class TimescaleExporter:
                     "Write queue full (%d); dropping the oldest state changes until it drains "
                     "(first dropped: %s)",
                     self._max_queue_size,
-                    dropped.entity_id,
+                    _describe(dropped),
                 )
             else:
-                _LOGGER.debug("Write queue full; dropped state change for %s", dropped.entity_id)
+                _LOGGER.debug("Write queue full; dropped %s", _describe(dropped))
 
         self._queue.append(item)
         size += 1
@@ -532,9 +578,9 @@ class TimescaleExporter:
         self.stats.last_flush_at = datetime.now(UTC)
         self._on_write_success()
 
-        await self._update_entity_metadata(written)
+        await self._update_entity_metadata([r for r in written if isinstance(r, StateChange)])
 
-    async def _write_isolating(self, rows: list[StateChange]) -> None:
+    async def _write_isolating(self, rows: list[QueueItem]) -> None:
         """Write ``rows``; on a permanent error, bisect to isolate bad rows.
 
         Transient errors propagate to the retry path. Rows already written by an
@@ -556,7 +602,57 @@ class TimescaleExporter:
             await self._write_isolating(rows[:mid])
             await self._write_isolating(rows[mid:])
 
-    async def _write_rows(self, rows: list[StateChange]) -> None:
+    async def _write_rows(self, rows: list[QueueItem]) -> None:
+        """Write ``rows``, one statement per item type.
+
+        The statements aren't atomic together, but each is idempotent, so a
+        retry after one of them failed is safe. States go last: a retry then
+        never counts states that were just written as duplicates.
+        """
+        if lifecycle := [r for r in rows if isinstance(r, LifecycleEvent)]:
+            await self._write_lifecycle(lifecycle)
+        if renames := [r for r in rows if isinstance(r, EntityRename)]:
+            await self._write_renames(renames)
+        if states := [r for r in rows if isinstance(r, StateChange)]:
+            await self._write_states(states)
+
+    async def _write_lifecycle(self, rows: list[LifecycleEvent]) -> None:
+        """Insert lifecycle events into ha_lifecycle (WP6)."""
+        pool = self._pool
+        if pool is None:
+            raise _NoPoolError
+        try:
+            details = [None if r.detail is None else json_dumps(r.detail) for r in rows]
+        except Exception as err:
+            raise RowEncodingError("can't serialize a lifecycle event's detail") from err
+        async with pool.acquire() as conn:
+            await conn.execute(
+                INSERT_LIFECYCLE_SQL,
+                [r.time for r in rows],
+                [sanitize_text(r.event) for r in rows],
+                [sanitize_text(r.ha_version) for r in rows],
+                details,
+                timeout=STATEMENT_TIMEOUT,
+            )
+
+    async def _write_renames(self, rows: list[EntityRename]) -> None:
+        """Insert entity renames into ha_entity_renames (WP7)."""
+        pool = self._pool
+        if pool is None:
+            raise _NoPoolError
+        async with pool.acquire() as conn:
+            await conn.execute(
+                INSERT_RENAMES_SQL,
+                [r.time for r in rows],
+                [sanitize_text(r.old) for r in rows],
+                [sanitize_text(r.new) for r in rows],
+                [sanitize_text(r.unique_id) for r in rows],
+                [sanitize_text(r.platform) for r in rows],
+                [sanitize_text(r.source) for r in rows],
+                timeout=STATEMENT_TIMEOUT,
+            )
+
+    async def _write_states(self, rows: list[StateChange]) -> None:
         """Run WRITE_STATES_SQL for ``rows`` (one round-trip)."""
         pool = self._pool
         if pool is None:
@@ -607,14 +703,14 @@ class TimescaleExporter:
         self.stats.total_duplicates += len(rows) - inserted
         _LOGGER.debug("Wrote %d state change(s), %d duplicate(s)", inserted, len(rows) - inserted)
 
-    async def _dead_letter(self, row: StateChange, err: BaseException) -> None:
+    async def _dead_letter(self, row: QueueItem, err: BaseException) -> None:
         """Move a row that can never be written to ha_dead_letter."""
         pool = self._pool
         if pool is None:
             raise _NoPoolError
         _LOGGER.error(
-            "Can't write state change for %s at %s (%r); moved it to ha_dead_letter",
-            row.entity_id,
+            "Can't write %s at %s (%r); moved it to ha_dead_letter",
+            _describe(row),
             row.time.isoformat(),
             err,
         )
@@ -622,7 +718,7 @@ class TimescaleExporter:
             async with pool.acquire() as conn:
                 await conn.execute(
                     INSERT_DEAD_LETTER_SQL,
-                    _safe_text(row.entity_id),
+                    _safe_text(_item_entity_id(row)),
                     row.time,
                     _dead_letter_payload(row),
                     _safe_text(repr(err)) or "",
@@ -630,9 +726,7 @@ class TimescaleExporter:
                 )
         except PERMANENT_ERRORS:
             # Shouldn't happen (everything is sanitized), but never stall on it.
-            _LOGGER.exception(
-                "Can't dead-letter the state change for %s; dropping it", row.entity_id
-            )
+            _LOGGER.exception("Can't dead-letter the %s; dropping it", _describe(row))
             self.stats.total_dropped += 1
         else:
             self.stats.total_dead_lettered += 1
@@ -857,8 +951,9 @@ class TimescaleExporter:
             batch_ids = {id(r) for r in batch}
             self._dead_lettered_ids -= batch_ids
             replay.offset += len(batch)
-            batch_min = min(r.time for r in batch)
-            if replay.min_time is None or batch_min < replay.min_time:
+            # Only states feed the aggregates that min_time refreshes.
+            batch_min = min((r.time for r in batch if isinstance(r, StateChange)), default=None)
+            if batch_min is not None and (replay.min_time is None or batch_min < replay.min_time):
                 replay.min_time = batch_min
             self.stats.total_replayed += len(batch)
             self.stats.last_flush_at = datetime.now(UTC)

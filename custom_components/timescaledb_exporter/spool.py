@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from .const import Origin
 from .db.serialize import json_dumps, serialize_attributes
-from .db.writer import QueueItem, StateChange
+from .db.writer import EntityRename, LifecycleEvent, QueueItem, StateChange
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -40,7 +40,6 @@ SEGMENT_PREFIX = "seg-"
 SEGMENT_SUFFIX = ".jsonl"
 
 KIND_STATE = "s"
-# Reserved record kinds: lifecycle events (WP6) and entity renames (WP7).
 KIND_LIFECYCLE = "l"
 KIND_RENAME = "r"
 
@@ -63,6 +62,28 @@ def encode_item(item: QueueItem) -> str:
     Attributes are stored as the sanitized JSON text from
     ``serialize_attributes``, so replay sends them as they are.
     """
+    if isinstance(item, LifecycleEvent):
+        return _dump_line(
+            {
+                "k": KIND_LIFECYCLE,
+                "t": item.time.isoformat(),
+                "ev": item.event,
+                "v": item.ha_version,
+                "d": item.detail,
+            }
+        )
+    if isinstance(item, EntityRename):
+        return _dump_line(
+            {
+                "k": KIND_RENAME,
+                "t": item.time.isoformat(),
+                "old": item.old,
+                "new": item.new,
+                "u": item.unique_id,
+                "p": item.platform,
+                "src": item.source,
+            }
+        )
     record: dict[str, Any] = {
         "k": KIND_STATE,
         "t": item.time.isoformat(),
@@ -74,6 +95,10 @@ def encode_item(item: QueueItem) -> str:
         "sc": item.is_state_change,
         "o": str(item.origin),
     }
+    return _dump_line(record)
+
+
+def _dump_line(record: dict[str, Any]) -> str:
     return json_dumps(record) + "\n"
 
 
@@ -83,11 +108,15 @@ def decode_item(line: str) -> QueueItem:
     if not isinstance(record, dict):
         raise ValueError("record is not an object")
     kind = record.get("k")
-    if kind != KIND_STATE:
+    if kind not in (KIND_STATE, KIND_LIFECYCLE, KIND_RENAME):
         raise ValueError(f"unsupported record kind {kind!r}")
     when = datetime.fromisoformat(record["t"])
     if when.tzinfo is None:
         raise ValueError("timestamp without a time zone")
+    if kind == KIND_LIFECYCLE:
+        return _decode_lifecycle(when, record)
+    if kind == KIND_RENAME:
+        return _decode_rename(when, record)
     entity_id = record["e"]
     if not isinstance(entity_id, str) or not entity_id:
         raise ValueError("missing entity_id")
@@ -114,6 +143,43 @@ def decode_item(line: str) -> QueueItem:
         is_state_change=is_state_change,
         origin=Origin(record.get("o", Origin.LIVE)),
     )
+
+
+def _decode_lifecycle(when: datetime, record: dict[str, Any]) -> LifecycleEvent:
+    detail = record.get("d")
+    if detail is not None and not isinstance(detail, dict):
+        raise ValueError("detail must be an object")
+    return LifecycleEvent(
+        time=when,
+        event=_required_text(record, "ev"),
+        ha_version=_optional_text(record, "v"),
+        detail=detail,
+    )
+
+
+def _decode_rename(when: datetime, record: dict[str, Any]) -> EntityRename:
+    return EntityRename(
+        time=when,
+        old=_required_text(record, "old"),
+        new=_required_text(record, "new"),
+        unique_id=_optional_text(record, "u"),
+        platform=_optional_text(record, "p"),
+        source=_required_text(record, "src"),
+    )
+
+
+def _required_text(record: dict[str, Any], key: str) -> str:
+    value = record[key]
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} must be non-empty text")
+    return value
+
+
+def _optional_text(record: dict[str, Any], key: str) -> str | None:
+    value = record.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be text")
+    return value
 
 
 # ── Spool ────────────────────────────────────────────────────────────────────

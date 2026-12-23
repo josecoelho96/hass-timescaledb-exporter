@@ -24,10 +24,14 @@ from custom_components.timescaledb_exporter.db.serialize import (
 )
 from custom_components.timescaledb_exporter.db.sql import (
     INSERT_DEAD_LETTER_SQL,
+    INSERT_LIFECYCLE_SQL,
+    INSERT_RENAMES_SQL,
     UPSERT_METADATA_SQL,
     WRITE_STATES_SQL,
 )
 from custom_components.timescaledb_exporter.db.writer import (
+    EntityRename,
+    LifecycleEvent,
     StateChange,
     TimescaleExporter,
     backoff_delay,
@@ -71,6 +75,9 @@ class FakeDB:
         self.writes: list[tuple[Any, ...]] = []
         self.dead_letters: list[tuple[Any, ...]] = []
         self.metadata: list[tuple[Any, ...]] = []
+        self.lifecycle: list[tuple[Any, ...]] = []
+        self.renames: list[tuple[Any, ...]] = []
+        self.rename_error: Exception | None = None
         self.write_handler: Callable[[list[str]], int] = len
         self.metadata_error: Exception | None = None
 
@@ -89,6 +96,14 @@ class FakeDB:
         if sql == INSERT_DEAD_LETTER_SQL:
             self.dead_letters.append(args)
             return "INSERT 0 1"
+        if sql == INSERT_LIFECYCLE_SQL:
+            self.lifecycle.append(args)
+            return f"INSERT 0 {len(args[0])}"
+        if sql == INSERT_RENAMES_SQL:
+            if self.rename_error:
+                raise self.rename_error
+            self.renames.append(args)
+            return f"INSERT 0 {len(args[0])}"
         if sql == UPSERT_METADATA_SQL:
             if self.metadata_error:
                 raise self.metadata_error
@@ -813,3 +828,40 @@ class TestMetadata:
         await exporter.flush()
         assert exporter.stats.total_dead_lettered == 1
         assert db.metadata == []
+
+
+# ── Lifecycle and rename items (shared by WP6 and WP7) ───────────────────────
+
+
+async def test_mixed_batch_uses_one_statement_per_type(db: FakeDB) -> None:
+    exporter = TimescaleExporter(db.pool)
+    exporter.enqueue(make_sc())
+    exporter.enqueue(LifecycleEvent(BASE_TIME, "ha_stop", "2026.12.1", {"n": 1}))
+    exporter.enqueue(EntityRename(BASE_TIME, "sensor.a", "sensor.b", "uid", "mqtt", "event"))
+    await exporter.flush()
+
+    assert db.written_entity_ids == ["sensor.temperature"]
+    assert db.lifecycle == [([BASE_TIME], ["ha_stop"], ["2026.12.1"], ['{"n":1}'])]
+    assert db.renames == [([BASE_TIME], ["sensor.a"], ["sensor.b"], ["uid"], ["mqtt"], ["event"])]
+    assert exporter.queue_size == 0
+    assert exporter.stats.total_writes == 1  # rows of ha_states only
+    assert len(db.metadata) == 1
+
+
+async def test_bad_rename_is_dead_lettered_alone(db: FakeDB) -> None:
+    db.rename_error = asyncpg.DataError("bad")
+    exporter = TimescaleExporter(db.pool)
+    exporter.enqueue(EntityRename(BASE_TIME, "sensor.a", "sensor.b", None, None, "event"))
+    exporter.enqueue(make_sc())
+    await exporter.flush()
+
+    assert db.written_entity_ids == ["sensor.temperature"]
+    assert [args[0] for args in db.dead_letters] == ["sensor.a"]
+    assert json.loads(db.dead_letters[0][2])["new"] == "sensor.b"
+
+
+async def test_full_queue_drops_items_without_entity_id(db: FakeDB) -> None:
+    exporter = TimescaleExporter(None, max_queue_size=1)
+    exporter.enqueue(LifecycleEvent(BASE_TIME, "ha_stop"))
+    assert exporter.enqueue(make_sc())
+    assert exporter.stats.total_dropped == 1

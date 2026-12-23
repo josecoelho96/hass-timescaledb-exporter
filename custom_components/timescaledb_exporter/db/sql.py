@@ -184,6 +184,21 @@ ORDER BY range_start
 
 COMPRESS_CHUNK_SQL = "SELECT compress_chunk($1::regclass, if_not_compressed => TRUE)"
 
+# ── Lifecycle events (WP6, V009) and entity renames (WP7, V010) ─────────────
+
+INSERT_LIFECYCLE_SQL = """
+INSERT INTO ha_lifecycle (time, event, ha_version, detail)
+SELECT t, e, v, d::jsonb
+FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[]) AS u(t, e, v, d)
+ON CONFLICT (time, event) DO NOTHING
+"""
+
+INSERT_RENAMES_SQL = """
+INSERT INTO ha_entity_renames (time, old_entity_id, new_entity_id, unique_id, platform, source)
+SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+ON CONFLICT (time, old_entity_id, new_entity_id) DO NOTHING
+"""
+
 # ── Legacy objects (WP5: drop_legacy_data service, and fresh installs) ──────
 
 # Legacy continuous aggregates, top-down (each before the one it's built on).
