@@ -137,6 +137,69 @@ zero. In production, Home Assistant keeps writing while the migration runs. Trea
 the peak lock count and the per-migration time as the numbers to watch: they tell
 you how long writes to the renamed tables will block.
 
+## Running a real Home Assistant against the migrated copy
+
+The report only covers the migrations. To see the integration itself work on real
+data (supervisor, live writes, the WP5 backfill and its aggregate refresh, restarts),
+keep the migrated clone and point a throwaway Home Assistant at it. This is manual and
+local only, like the rest of this document.
+
+1. Run the check with `KEEP_CLONE=1`. Note the clone name it prints
+   (`kept clone database prodcheck_run_…`).
+2. Put the prod-check container on a Docker network with a throwaway Home Assistant:
+
+   ```bash
+   docker network create ha-prodcopy-check
+   docker network connect ha-prodcopy-check ha-tsdb-prod-check
+   ```
+
+   Start Home Assistant (the same image as `e2e/docker-compose.yml`) on that network,
+   bound to `127.0.0.1` only, with this checkout's `custom_components/timescaledb_exporter`
+   mounted read-only, and a fresh config directory outside the repo.
+3. Onboard it and add the integration, as `e2e/test_smoke.py` does: host
+   `ha-tsdb-prod-check`, port `5432`, the clone as database, SSL off. Connect as the
+   role that owns `schema_migrations` (the production user), with the container's
+   `POSTGRES_PASSWORD`: prod-check gave that role a login with that password. Don't
+   print either.
+4. Watch `ha_backfill_progress` (phase, `rows_copied`, `copy_done_from`) and the Home
+   Assistant log. Useful checks while it runs:
+   - live writes: set a test entity's state through the API and time how long it takes
+     to appear in `ha_states` with `origin = 'live'`;
+   - restart: stop and start Home Assistant mid-copy; the copy should resume from the
+     same `copy_done_from`, and `rows_copied` should equal
+     `SELECT count(*) FROM ha_states WHERE origin = 'backfill'`;
+   - the Grafana dashboard queries, with `$__timeFilter` and `$entity_id` filled in.
+
+Things to know:
+
+- A **new** config entry has no saved options, so the backfill uses the default
+  retention (365 days raw) and copies only that range. Set your production options in
+  the integration's Options right after adding it if you want your real range
+  (see D9 in `docs/IMPROVEMENT_PLAN.md`).
+- The prod-check container runs with `timescaledb.max_background_workers=0`, so
+  TimescaleDB's own scheduled jobs (compression, retention, scheduled refreshes) don't
+  run. The backfill and its refreshes run from Home Assistant and are unaffected.
+- Home Assistant access tokens expire after 30 minutes; keep the refresh token if a
+  script needs to call the API later.
+- **Disk:** the clone grows a lot while legacy and v2 data coexist. In the run above it
+  went from 5.9 GB to 17 GB: `ha_states_legacy` 3.8 GB, legacy caggs 2.1 GB, v2
+  `ha_states` 2.8 GB (compressed as it was copied), `ha_state_attributes` 0.6 GB, and
+  v2 caggs 8.1 GB, **uncompressed**, because their compression policy is a background
+  job and background workers are off here. Docker Desktop's disk (59 GB here) was 99%
+  full with the template, one clone and the usual images. Run large counts one day at
+  a time; a single `DISTINCT` over the whole range ran out of temp space.
+- Clean up with `docker compose down` for Home Assistant, `docker network rm
+  ha-prodcopy-check` and `make prod-check-down`.
+
+## Results log
+
+Add a row each time this is run on a real dump.
+
+| Date | Checkout | Dump | Result |
+|---|---|---|---|
+| 2026-12-19 | `main` @ 40ab5df (after WP5) | 2026-12-17, 2.5 GB, 88,020,233 raw rows from 2025-05-26 | **PASS.** Clone 517 s (template reused). V008 2.09 s, no lock waits, peak 4,727 locks held (table holds ~25,600). All raw rows and every cagg's rows kept in the `*_legacy` objects. |
+| 2026-12-19 to 2026-12-22 | same, real Home Assistant 2026.12.2, default options | same clone | **Backfill done**, 64,887,632 rows for the 365-day range. Row counts match: the range holds 64,887,698 legacy rows, 64,887,632 of them distinct (entity, time) pairs, and exactly those were copied (the 66 duplicates skipped, none outside the range). Copy: about 63 minutes; about 64 s per day-window for the first 10 (cold cache), then 7–11 s per window, roughly 20k rows/s, 200k–390k rows per day. Live writes reached `ha_states` in 0.5–1.7 s during the copy. Resumes: a Home Assistant restart mid-copy resumed from the same day with no duplicates, but logged an ERROR at shutdown (D8). A laptop restart then killed the database mid-refresh; a new Home Assistant with a new config entry resumed the refresh from the saved progress. Dashboard: 9 of 10 queries ran, under 1.5 s each, with the aggregate panels filled after the refresh; "Compression Ratio" uses a removed TimescaleDB view (D11). `drop_legacy_data` without `include_aggregates` refused (HTTP 400: `ha_state_changes_daily_legacy` holds history from before 2025-12-20) and dropped nothing. |
+
 ## Privacy
 
 The report holds only counts, object names, timings and lock metadata. It never
