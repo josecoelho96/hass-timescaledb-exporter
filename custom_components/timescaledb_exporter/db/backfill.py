@@ -57,7 +57,6 @@ from .sql import (
     BACKFILL_START_REFRESH_SQL,
     BACKFILL_TASK,
     BACKFILL_TRY_LOCK_SQL,
-    BACKFILL_UNLOCK_SQL,
     COMPRESS_CHUNK_SQL,
     DROP_LEGACY_CAGG_SQL,
     DROP_LEGACY_TABLE_SQL,
@@ -84,6 +83,7 @@ REFRESH_STEP = timedelta(days=30)
 DROP_TIMEOUT = 600  # seconds; waits for locks held by policy jobs
 WINDOW_PAUSE = 0.5  # seconds between windows
 LIVE_POLL = 5.0  # seconds between checks while paused for live data
+CLOSE_TIMEOUT = 5  # seconds to wait for a cancelled query to end when closing
 RETRY_DELAY = 300.0  # seconds after a failed run
 MAX_FAILURES = 5  # consecutive failed runs before giving up until restart
 PROGRESS_LOG_EVERY = 10  # windows
@@ -148,6 +148,20 @@ async def read_progress(conn: asyncpg.Connection) -> BackfillProgress | None:
     """Read the legacy backfill's progress row (None if it's missing)."""
     record = await conn.fetchrow(BACKFILL_READ_PROGRESS_SQL, BACKFILL_TASK)
     return BackfillProgress.from_record(record) if record is not None else None
+
+
+async def _close_connection(conn: asyncpg.Connection) -> None:
+    """Close the backfill's connection instead of handing it back to the pool.
+
+    Handing it back resets it first, which logs an error if the backfill was stopped
+    inside a transaction, or if the database goes away meanwhile (D8). Closing also
+    frees the advisory lock. It waits until the server has stopped a cancelled query:
+    terminate() wouldn't, and the query would go on and keep the lock.
+    """
+    try:
+        await conn.close(timeout=CLOSE_TIMEOUT)
+    except Exception as err:
+        _LOGGER.debug("The backfill's connection didn't close cleanly: %r", err)
 
 
 # ── Dropping the legacy objects ─────────────────────────────────────────────
@@ -347,15 +361,15 @@ class LegacyBackfill:
 
     async def run_once(self, pool: asyncpg.Pool) -> None:
         """Take the advisory lock on a dedicated connection and advance the backfill."""
-        async with pool.acquire() as conn:
+        conn = await pool.acquire()
+        try:
             if not await conn.fetchval(BACKFILL_TRY_LOCK_SQL):
                 _LOGGER.info("Another legacy backfill holds the lock; not starting one here")
                 return
-            try:
-                await self._backfill(conn)
-            finally:
-                with contextlib.suppress(Exception):
-                    await conn.execute(BACKFILL_UNLOCK_SQL)
+            await self._backfill(conn)
+        finally:
+            # Shielded, so stopping can't interrupt it; it goes on in the background.
+            await asyncio.shield(_close_connection(conn))
 
     # ── Steps ────────────────────────────────────────────────────────────────
 

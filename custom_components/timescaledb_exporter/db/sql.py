@@ -87,8 +87,8 @@ CAGG_REFRESH_ORDER = (
 BACKFILL_TASK = "legacy_states_v2"
 
 # Session-level advisory lock: one backfill at a time, even across HA instances.
+# It is freed when the backfill closes its connection.
 BACKFILL_TRY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('ha_backfill'))"
-BACKFILL_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('ha_backfill'))"
 
 BACKFILL_READ_PROGRESS_SQL = """
 SELECT phase, lower_bound, upper_bound, copy_done_from, refresh_done_until,

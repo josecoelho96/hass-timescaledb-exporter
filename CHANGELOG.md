@@ -61,6 +61,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Stopping Home Assistant during the legacy backfill no longer logs "Resetting connection with an active transaction" (D8), nor an error if the database goes away at that moment.
 - The status sensor never showed `error` in Home Assistant: each poll cleared it before the state was read.
 - The Grafana "Compression Ratio" panel and the compression stats in the diagnostics work again on current TimescaleDB versions, which no longer have the view they used.
 - Refreshing the continuous aggregates after replaying the disk spool no longer reaches back past the raw data retention, which would have emptied older aggregate rows.
