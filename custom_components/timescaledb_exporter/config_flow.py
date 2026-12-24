@@ -17,6 +17,8 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNA
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    LabelSelector,
+    LabelSelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -33,9 +35,12 @@ from .const import (
     CONF_DATABASE,
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
+    CONF_EXCLUDED_LABELS,
     CONF_EXPORTED_EVENT_TYPES,
     CONF_FLUSH_INTERVAL,
     CONF_IGNORE_STARTUP_UNAVAILABLE,
+    CONF_INCLUDED_DOMAINS,
+    CONF_INCLUDED_ENTITY_GLOBS,
     CONF_RETENTION_DAILY_DAYS,
     CONF_RETENTION_EVENTS_DAYS,
     CONF_RETENTION_HOURLY_DAYS,
@@ -60,6 +65,7 @@ from .const import (
     MIN_SPOOL_MAX_MB,
 )
 from .events import invalid_event_types
+from .filters import EntityFilter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -260,6 +266,14 @@ class TimescaleDBExporterConfigFlow(ConfigFlow, domain=DOMAIN):
         return TimescaleDBExporterOptionsFlow()
 
 
+def _split(text: str, separator: str) -> list[str]:
+    return [part.strip() for part in text.split(separator) if part.strip()]
+
+
+def _suggested(value: Any) -> dict[str, Any]:
+    return {"suggested_value": value}
+
+
 class TimescaleDBExporterOptionsFlow(OptionsFlow):
     """Handle options flow for TimescaleDB Exporter."""
 
@@ -268,28 +282,27 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         placeholders = {"event_types": ""}
         if user_input is not None:
-            submitted = dict(user_input)
             event_types = list(
-                dict.fromkeys(
-                    t.strip()
-                    for t in user_input.get(CONF_EXPORTED_EVENT_TYPES, "").splitlines()
-                    if t.strip()
-                )
+                dict.fromkeys(_split(user_input.get(CONF_EXPORTED_EVENT_TYPES, ""), "\n"))
             )
             user_input[CONF_EXPORTED_EVENT_TYPES] = event_types
             if invalid := invalid_event_types(event_types):
                 errors[CONF_EXPORTED_EVENT_TYPES] = "unsupported_event_types"
                 placeholders["event_types"] = ", ".join(invalid)
-            # Parse the multiline globs into a list
-            raw_globs = user_input.get(CONF_EXCLUDED_ENTITY_GLOBS, "")
-            user_input[CONF_EXCLUDED_ENTITY_GLOBS] = [
-                g.strip() for g in raw_globs.splitlines() if g.strip()
-            ]
-            # Parse the comma-separated domains into a list
-            raw_domains = user_input.get(CONF_EXCLUDED_DOMAINS, "")
-            user_input[CONF_EXCLUDED_DOMAINS] = [
-                d.strip() for d in raw_domains.split(",") if d.strip()
-            ]
+            for key in (CONF_INCLUDED_ENTITY_GLOBS, CONF_EXCLUDED_ENTITY_GLOBS):
+                user_input[key] = _split(user_input.get(key, ""), "\n")
+            for key in (CONF_INCLUDED_DOMAINS, CONF_EXCLUDED_DOMAINS):
+                user_input[key] = _split(user_input.get(key, ""), ",")
+            user_input.setdefault(CONF_EXCLUDED_LABELS, [])
+            # A typo in the include filters would silently stop the export.
+            entity_filter = EntityFilter(self.hass, user_input)
+            entity_ids = self.hass.states.async_entity_ids()
+            if (
+                entity_filter.has_includes
+                and entity_ids
+                and all(entity_filter.is_excluded(entity_id) for entity_id in entity_ids)
+            ):
+                errors["base"] = "no_entity_matches"
             # Cast numeric fields
             for key in (
                 CONF_BATCH_SIZE,
@@ -307,7 +320,8 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
             if not errors:
                 return self.async_create_entry(data=user_input)
 
-        current = self.config_entry.options
+        # After an error, show what was submitted.
+        current = self.config_entry.options if user_input is None else user_input
 
         options_schema = vol.Schema(
             {
@@ -328,14 +342,27 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(min=1, max=60, step=1, mode=NumberSelectorMode.SLIDER)
                 ),
+                # Suggested, not defaults: a default would come back when it's cleared.
+                vol.Optional(
+                    CONF_INCLUDED_ENTITY_GLOBS,
+                    description=_suggested("\n".join(current.get(CONF_INCLUDED_ENTITY_GLOBS, []))),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)),
+                vol.Optional(
+                    CONF_INCLUDED_DOMAINS,
+                    description=_suggested(",".join(current.get(CONF_INCLUDED_DOMAINS, []))),
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
                 vol.Optional(
                     CONF_EXCLUDED_ENTITY_GLOBS,
-                    default="\n".join(current.get(CONF_EXCLUDED_ENTITY_GLOBS, [])),
+                    description=_suggested("\n".join(current.get(CONF_EXCLUDED_ENTITY_GLOBS, []))),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)),
                 vol.Optional(
                     CONF_EXCLUDED_DOMAINS,
-                    default=",".join(current.get(CONF_EXCLUDED_DOMAINS, [])),
+                    description=_suggested(",".join(current.get(CONF_EXCLUDED_DOMAINS, []))),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Optional(
+                    CONF_EXCLUDED_LABELS,
+                    description=_suggested(current.get(CONF_EXCLUDED_LABELS, [])),
+                ): LabelSelector(LabelSelectorConfig(multiple=True)),
                 vol.Optional(
                     CONF_COMPRESSION_AFTER_DAYS,
                     default=current.get(
@@ -380,12 +407,9 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                         CONF_IGNORE_STARTUP_UNAVAILABLE, DEFAULT_IGNORE_STARTUP_UNAVAILABLE
                     ),
                 ): BooleanSelector(),
-                # Suggested, not a default: a default would come back when it's cleared.
                 vol.Optional(
                     CONF_EXPORTED_EVENT_TYPES,
-                    description={
-                        "suggested_value": "\n".join(current.get(CONF_EXPORTED_EVENT_TYPES, []))
-                    },
+                    description=_suggested("\n".join(current.get(CONF_EXPORTED_EVENT_TYPES, []))),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)),
                 vol.Optional(
                     CONF_RETENTION_EVENTS_DAYS,
@@ -395,8 +419,6 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                 ),
             }
         )
-        if errors:
-            options_schema = self.add_suggested_values_to_schema(options_schema, submitted)
 
         return self.async_show_form(
             step_id="init",

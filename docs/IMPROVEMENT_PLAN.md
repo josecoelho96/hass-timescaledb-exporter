@@ -942,7 +942,7 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 1. **Binary states as numbers (opt-in): dropped**, replaced by item 2. The idea was to map `on/off` and the like to `1.0`/`0.0` in `state_numeric`. The existing aggregates average over events, not time, so that doesn't give duty cycles: a switch that is on for 10 minutes of an hour, with one `on` event in it, averages to 1.
 2. **Time-weighted averages: designed and built, see 9.2.** The original idea, `average(tws)` per hour, ignores the time before the first and after the last event of each hour, and is NULL for an hour with one event.
 3. **Bus event export: designed and built, see 9.3.** Option `exported_event_types`; typical values: `automation_triggered`, `script_started`, `call_service`, `logbook_entry`.
-4. **Include filters and label filters:** `included_entity_globs`, `included_domains`, `excluded_labels`. Include filters are evaluated first, then exclusions. Label filters need the registry lookup, so cache it and refresh on registry events.
+4. **Include filters and label filters: designed and built, see 9.4.** Options `included_entity_globs`, `included_domains` and `excluded_labels`.
 5. **Recorder import:** service `timescaledb_exporter.import_recorder_history(start, end)`. It reads `states` and `state_attributes` from HA's recorder DB through `homeassistant.components.recorder.get_instance(hass)` (in the recorder executor) and writes with `origin = 'recorder_import'`. It's idempotent thanks to the unique constraint.
 6. **Attribute cache:** keep an LRU (10k) of attribute JSON strings known to be in the DB, and send `NULL` JSON plus a precomputed id for those. This only matters if profiling shows the attribute insert is a bottleneck. **Don't do it without measurements.**
 
@@ -978,6 +978,20 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 - **Queue and spool:** a fourth item type, on the same write path. Under pressure, events are dropped like state changes; renames and lifecycle markers still come first.
 - **Retention:** option `retention_events_days` (default 365, 0 = forever).
 - **Stats:** `total_events` in the diagnostics. No sensor.
+
+### 9.4 Include and label filters (design)
+
+**Goal:** export only chosen entities, and exclude entities by label instead of by name.
+
+**Files:** `filters.py` (new), `config_flow.py`, `__init__.py`, `listener.py`, `lifecycle.py`, `registry.py`, strings, tests.
+
+- **Order:** without include filters every entity is included; with them, one matching domain or pattern is enough. Exclusions are applied after that and always win, so an entity can't be included back out of an excluded domain.
+- **Labels** count on the entity, its device or its area (its own area, or else its device's), like Home Assistant's label targets. The option stores label ids, so renaming a label changes nothing. Deleting a label makes its entities export again.
+- **Cache:** the answer is kept per entity, since it's asked for every state change, and forgotten when the options or the entity, device or area registry change.
+- **Moved out of the writer:** the filter needs the registries, and the writer never used it. The state listener and the startup snapshot ask it directly.
+- **State changes only**, like the exclusions: events, renames and registry metadata are stored for every entity. The legacy backfill copies everything too.
+- **Changing a filter** affects later state changes only. Stored data stays, and an entity that is exported again gets its next row when it changes.
+- **Typos:** the options form refuses include filters if no current entity would be exported. A typo in an exclusion only exports too much.
 
 ---
 

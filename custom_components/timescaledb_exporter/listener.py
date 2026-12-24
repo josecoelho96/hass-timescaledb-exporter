@@ -37,8 +37,10 @@ def async_setup_listener(
     hass: HomeAssistant,
     exporter: TimescaleExporter,
     ignore_initial_unavailable: Callable[[], bool] | None = None,
+    *,
+    is_excluded: Callable[[str], bool] | None = None,
 ) -> Callable[[], None]:
-    """Register a listener for all state change events.
+    """Register a listener for the state changes of entities that aren't excluded.
 
     While ``ignore_initial_unavailable()`` is true, an entity's first state is
     dropped if it's unavailable or unknown (startup noise, WP6).
@@ -56,8 +58,7 @@ def async_setup_listener(
 
         entity_id: str = event.data["entity_id"]
 
-        # Apply exclusion filters
-        if exporter.is_excluded(entity_id):
+        if is_excluded is not None and is_excluded(entity_id):
             return
 
         old_state = event.data.get("old_state")

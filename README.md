@@ -20,7 +20,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
 - **Event export** — optionally store chosen Home Assistant events, such as triggered automations and service calls, to see what caused a state change
 - **Entity metadata tracking** — domain, friendly name, unit, device class
-- **Configurable exclusions** — don't record the states of entities matching a glob pattern, or of entire domains
+- **Configurable filters** — choose which entities' states are recorded, by glob pattern, domain or label
 - **Diagnostic sensors** — 15 individual entities (status, total writes/errors/retries/dropped/duplicates/dead-lettered/spooled/replayed, queue size, queue high watermark, last flush, spool pending, spool size, backfill progress) with proper `state_class` for HA long-term statistics
 - **Repairs issues** — when the database has been unreachable for 5 minutes, the disk spool is almost full, or the copy of the legacy data needs attention
 - **UI-based configuration** — full Config Flow + Options Flow, no YAML needed
@@ -78,8 +78,11 @@ After setup, click **Configure** on the integration to adjust:
 |--------|---------|-------------|
 | Batch size | 500 | Rows per write statement (1–5000) |
 | Flush interval | 1s | How often to flush the write buffer |
+| Only export these entity patterns | _(empty)_ | Glob patterns to export (one per line, e.g. `sensor.power_*`) |
+| Only export these domains | _(empty)_ | Domains to export (comma-separated, e.g. `sensor,climate`) |
 | Excluded entity patterns | _(empty)_ | Glob patterns to exclude (one per line, e.g. `sensor.weather_*`) |
 | Excluded domains | _(empty)_ | Domains to exclude (comma-separated, e.g. `automation,script`) |
+| Excluded labels | _(empty)_ | Excludes entities with one of these labels, or whose device or area has it |
 | Compress after (days) | 7 | Compress data chunks older than N days |
 | Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever) |
 | Keep hourly aggregates (days) | 730 | Retention for hourly summaries |
@@ -87,7 +90,9 @@ After setup, click **Configure** on the integration to adjust:
 | Event types to export | _(empty)_ | Home Assistant events to store in `ha_events` (one per line, e.g. `automation_triggered`). See [Events](#events) |
 | Keep exported events (days) | 365 | Retention for `ha_events` (0 = forever) |
 
-Exclusions apply to state changes only: exported events, renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
+Without the "only export" filters, every entity is exported. With them, an entity has to match at least one. Exclusions always win.
+
+The filters apply to state changes only: exported events, renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
 
 ## Database Schema
 

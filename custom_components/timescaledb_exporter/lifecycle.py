@@ -61,12 +61,14 @@ class LifecycleTracker:
         entry: ConfigEntry,
         exporter: TimescaleExporter,
         spool: DiskSpool,
+        is_excluded: Callable[[str], bool],
     ) -> None:
         """Initialize the tracker (nothing is recorded until async_start)."""
         self._hass = hass
         self._entry = entry
         self._exporter = exporter
         self._spool = spool
+        self._is_excluded = is_excluded
         self._pool: asyncpg.Pool | None = None  # once the database is ready
         # Set once the spool left by earlier runs has been scanned.
         self.spool_loaded = asyncio.Event()
@@ -218,7 +220,7 @@ class LifecycleTracker:
         old: list[StateChange] = []
         for start in range(0, len(states), SNAPSHOT_CHUNK):
             for state in states[start : start + SNAPSHOT_CHUNK]:
-                if self._exporter.is_excluded(state.entity_id):
+                if self._is_excluded(state.entity_id):
                     continue
                 item = state_change_from_state(state, is_state_change=None, origin=Origin.SNAPSHOT)
                 self._exporter.enqueue(item)

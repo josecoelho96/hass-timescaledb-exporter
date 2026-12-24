@@ -261,7 +261,7 @@ class FakeSpool:
 
 @pytest.fixture
 def exporter() -> TimescaleExporter:
-    exporter = TimescaleExporter(pool=None, excluded_domains=["automation"])
+    exporter = TimescaleExporter(pool=None)
     exporter.state = WriterState.CONNECTED
     return exporter
 
@@ -282,7 +282,13 @@ def tracker(
     monkeypatch.setattr(lifecycle_module, "backoff_delay", lambda attempt: 0)
     entry = MockConfigEntry(domain=DOMAIN)
     entry.add_to_hass(hass)
-    tracker = LifecycleTracker(hass, entry, exporter, spool)  # type: ignore[arg-type]
+    tracker = LifecycleTracker(
+        hass,
+        entry,
+        exporter,
+        spool,  # type: ignore[arg-type]
+        lambda entity_id: entity_id.startswith("automation."),
+    )
     tracker.spool_loaded.set()
     return tracker
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import patch
 
 import asyncpg
@@ -379,3 +380,68 @@ async def test_options_flow_ignore_startup_unavailable(
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options["ignore_startup_unavailable"] is True
+
+
+async def test_options_flow_filters_can_be_cleared(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """The form shows the saved filters; the frontend leaves out cleared fields."""
+    filters = {
+        "included_entity_globs": "sensor.a*\nsensor.b*",
+        "included_domains": "light, switch",
+        "excluded_entity_globs": "sensor.c*",
+        "excluded_domains": "automation",
+        "excluded_labels": ["no_export"],
+    }
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input=dict(filters)
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert {key: entry.options[key] for key in filters} == {
+        "included_entity_globs": ["sensor.a*", "sensor.b*"],
+        "included_domains": ["light", "switch"],
+        "excluded_entity_globs": ["sensor.c*"],
+        "excluded_domains": ["automation"],
+        "excluded_labels": ["no_export"],
+    }
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    suggested = _suggested_values(result)
+    assert suggested["included_domains"] == "light,switch"
+    assert suggested["excluded_labels"] == ["no_export"]
+    result = await hass.config_entries.options.async_configure(result["flow_id"], user_input={})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert all(entry.options[key] == [] for key in filters)
+
+
+async def test_options_flow_refuses_filters_that_match_nothing(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A typo would silently stop the export. The form keeps what was entered."""
+    hass.config_entries.async_update_entry(entry, options={"excluded_domains": ["script"]})
+    hass.states.async_set("sensor.a", "1")
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"included_domains": "sensors", "batch_size": 7}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "no_entity_matches"}
+    suggested = _suggested_values(result)
+    assert suggested["included_domains"] == "sensors"
+    assert suggested["excluded_domains"] == ""  # cleared, so it stays cleared
+    defaults = {str(key): key.default for key in result["data_schema"].schema}
+    assert defaults["batch_size"]() == 7
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"included_domains": "sensor"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+def _suggested_values(result: Any) -> dict[str, Any]:
+    return {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+        if key.description
+    }

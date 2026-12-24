@@ -110,7 +110,7 @@ def db() -> FakeDB:
 @pytest.fixture
 def exporter() -> TimescaleExporter:
     """An exporter without a pool: it only queues."""
-    return TimescaleExporter(None, excluded_domains=["sensor"])
+    return TimescaleExporter(None)
 
 
 @pytest.fixture

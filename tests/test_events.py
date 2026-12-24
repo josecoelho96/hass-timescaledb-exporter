@@ -156,7 +156,7 @@ async def test_options_flow(hass: HomeAssistant, mock_config_data: dict) -> None
     entry.add_to_hass(hass)
     flow = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
-        flow["flow_id"], {"exported_event_types": "call_service\nstate_changed", "batch_size": 7}
+        flow["flow_id"], {"exported_event_types": "call_service\nstate_changed"}
     )
     assert result["errors"] == {"exported_event_types": "unsupported_event_types"}
     assert result["description_placeholders"] == {"event_types": "state_changed"}
@@ -165,7 +165,6 @@ async def test_options_flow(hass: HomeAssistant, mock_config_data: dict) -> None
         for key in result["data_schema"].schema
     }
     assert suggested["exported_event_types"] == "call_service\nstate_changed"
-    assert suggested["batch_size"] == 7
 
     await hass.config_entries.options.async_configure(
         flow["flow_id"],

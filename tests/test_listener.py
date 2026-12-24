@@ -15,7 +15,6 @@ from custom_components.timescaledb_exporter.listener import async_setup_listener
 def mock_exporter() -> MagicMock:
     """Return a mock TimescaleExporter."""
     exporter = MagicMock(spec=TimescaleExporter)
-    exporter.is_excluded = MagicMock(return_value=False)
     exporter.enqueue = MagicMock(return_value=True)
     return exporter
 
@@ -71,14 +70,16 @@ async def test_entity_removed_skipped(hass: HomeAssistant, mock_exporter: MagicM
 
 async def test_excluded_entity_skipped(hass: HomeAssistant, mock_exporter: MagicMock) -> None:
     """Test that excluded entities are not enqueued."""
-    mock_exporter.is_excluded.return_value = True
-
-    unsub = async_setup_listener(hass, mock_exporter)
+    unsub = async_setup_listener(
+        hass, mock_exporter, is_excluded=lambda entity_id: entity_id == "automation.test"
+    )
 
     hass.states.async_set("automation.test", "on")
+    hass.states.async_set("sensor.a", "1")
     await hass.async_block_till_done()
 
-    mock_exporter.enqueue.assert_not_called()
+    [call] = mock_exporter.enqueue.call_args_list
+    assert call[0][0].entity_id == "sensor.a"
 
     unsub()
 

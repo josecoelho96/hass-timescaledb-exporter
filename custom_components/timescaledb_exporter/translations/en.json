@@ -50,12 +50,15 @@
     "step": {
       "init": {
         "title": "TimescaleDB Exporter Options",
-        "description": "Configure export behavior, exclusions, and data retention policies. Exclusions apply to state changes only: renames and registry data (unique id, area, labels) are stored for every entity. Set retention days to 0 to keep data forever.",
+        "description": "Configure export behavior, filters, and data retention policies. Without include filters every entity is exported; with them, only entities that match at least one. Exclusions always win. The filters apply to state changes only: renames and registry data (unique id, area, labels) are stored for every entity. Set retention days to 0 to keep data forever.",
         "data": {
           "batch_size": "Batch size (records per write)",
           "flush_interval": "Flush interval (seconds)",
+          "included_entity_globs": "Only export these entity patterns (one per line, e.g. sensor.power_*)",
+          "included_domains": "Only export these domains (comma-separated, e.g. sensor,climate)",
           "excluded_entity_globs": "Excluded entity patterns (one per line, e.g. sensor.weather_*)",
           "excluded_domains": "Excluded domains (comma-separated, e.g. automation,script)",
+          "excluded_labels": "Excluded labels",
           "compression_after_days": "Compress data after (days)",
           "retention_raw_days": "Keep raw data for (days, 0 = forever)",
           "retention_hourly_days": "Keep hourly aggregates for (days, 0 = forever)",
@@ -66,11 +69,13 @@
           "retention_events_days": "Keep exported events for (days, 0 = forever)"
         },
         "data_description": {
+          "excluded_labels": "Excludes entities that have one of these labels themselves, or whose device or area has it.",
           "exported_event_types": "Typical ones: automation_triggered, script_started, call_service. Values under keys that look like secrets (such as password, token or code) are not stored, but other data is, including the text of notifications."
         }
       }
     },
     "error": {
+      "no_entity_matches": "With these filters no entity would be exported. Check the spelling of the patterns and domains to export.",
       "unsupported_event_types": "These event types can't be exported: {event_types}. State changes are always exported, and * isn't supported."
     }
   },

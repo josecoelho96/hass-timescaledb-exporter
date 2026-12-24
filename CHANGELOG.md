@@ -66,9 +66,13 @@ All notable changes to this project will be documented in this file.
   - New option **Event types to export** (`exported_event_types`, empty by default) stores the chosen Home Assistant events, such as `automation_triggered` or `call_service`, in the new `ha_events` table, with their data and context. Joined with `ha_states` on the context id, they show what caused a state change (see the README).
   - Values under keys that look like secrets (`password`, `token`, `code`, …) are redacted before they are queued. Other data, such as the text of notifications, is stored as is.
   - Events go through the write queue and the disk spool, so they survive a database outage. New option **Keep exported events** (`retention_events_days`, default 365 days, 0 = forever).
+- **Include and label filters** — WP9 of the v0.2.0 plan:
+  - New options **Only export these entity patterns** (`included_entity_globs`) and **Only export these domains** (`included_domains`). An entity that matches either is exported, unless an exclusion matches too. The form refuses filters that no current entity matches.
+  - New option **Excluded labels** (`excluded_labels`): excludes entities that have one of the labels themselves, or whose device or area has it. Label changes apply at once.
 
 ### Fixed
 
+- The excluded entity patterns and domains can be cleared in the options again: an emptied field got its old value back.
 - Stopping Home Assistant during the legacy backfill no longer logs "Resetting connection with an active transaction" (D8), nor an error if the database goes away at that moment.
 - The status sensor never showed `error` in Home Assistant: each poll cleared it before the state was read.
 - The Grafana "Compression Ratio" panel and the compression stats in the diagnostics work again on current TimescaleDB versions, which no longer have the view they used.
