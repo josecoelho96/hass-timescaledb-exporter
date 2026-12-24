@@ -20,6 +20,8 @@ CONF_RETENTION_DAILY_DAYS = "retention_daily_days"
 CONF_CHUNK_INTERVAL_HOURS = "chunk_interval_hours"
 CONF_SPOOL_MAX_MB = "spool_max_mb"
 CONF_IGNORE_STARTUP_UNAVAILABLE = "ignore_startup_unavailable"
+CONF_EXPORTED_EVENT_TYPES = "exported_event_types"
+CONF_RETENTION_EVENTS_DAYS = "retention_events_days"
 
 # Defaults
 DEFAULT_PORT = 5432
@@ -30,6 +32,7 @@ DEFAULT_COMPRESSION_AFTER_DAYS = 7
 DEFAULT_RETENTION_RAW_DAYS = 365
 DEFAULT_RETENTION_HOURLY_DAYS = 730
 DEFAULT_RETENTION_DAILY_DAYS = 0  # 0 = keep forever
+DEFAULT_RETENTION_EVENTS_DAYS = 365
 DEFAULT_CHUNK_INTERVAL_HOURS = 24
 DEFAULT_MAX_QUEUE_SIZE = 50000  # ~25 MB worst case for typical events (~0.5 KB each)
 DEFAULT_SPOOL_MAX_MB = 512  # disk spool cap (WP4); 0 disables spooling

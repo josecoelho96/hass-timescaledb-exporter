@@ -62,6 +62,10 @@ All notable changes to this project will be documented in this file.
   - New SQL function `ha_time_weighted(entity_id, from, to, bucket)`: averages weighted by how long each value lasted, and the share of time that on/off entities, covers, locks and people were on, open, locked or home. It fills hours without events, leaves out unavailable time (reported as `known_fraction`) and follows renames. See the README.
   - It reads the new continuous aggregate `ha_states_hourly_tw`, which covers existing raw data too and follows the hourly retention option.
   - Needs the `timescaledb_toolkit` extension, which the exporter creates if it's available and the database user may do so. Without it, everything else works as before.
+- **Bus event export** — WP9 of the v0.2.0 plan (`V011__events.sql`):
+  - New option **Event types to export** (`exported_event_types`, empty by default) stores the chosen Home Assistant events, such as `automation_triggered` or `call_service`, in the new `ha_events` table, with their data and context. Joined with `ha_states` on the context id, they show what caused a state change (see the README).
+  - Values under keys that look like secrets (`password`, `token`, `code`, …) are redacted before they are queued. Other data, such as the text of notifications, is stored as is.
+  - Events go through the write queue and the disk spool, so they survive a database outage. New option **Keep exported events** (`retention_events_days`, default 365 days, 0 = forever).
 
 ### Fixed
 

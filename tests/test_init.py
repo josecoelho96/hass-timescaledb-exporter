@@ -29,7 +29,11 @@ from custom_components.timescaledb_exporter.db.sql import (
     UPSERT_REGISTRY_METADATA_SQL,
     WRITE_STATES_SQL,
 )
-from custom_components.timescaledb_exporter.db.writer import EntityRename, TimescaleExporter
+from custom_components.timescaledb_exporter.db.writer import (
+    BusEvent,
+    EntityRename,
+    TimescaleExporter,
+)
 from custom_components.timescaledb_exporter.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -68,6 +72,7 @@ def db(mock_pool: MagicMock) -> Iterator[DbMocks]:
         patch(f"{CONNECTION}.MigrationManager") as manager_cls,
         patch(f"{CONNECTION}.apply_retention_policies", AsyncMock()) as retention,
         patch(f"{CONNECTION}.apply_compression_policy", AsyncMock()) as compression,
+        patch(f"{CONNECTION}.apply_events_retention", AsyncMock()),
         patch(f"{CONNECTION}.ensure_time_weighted", AsyncMock()),
         patch(f"{CONNECTION}.backoff_delay", return_value=0),
         patch(f"{WRITER}.backoff_delay", return_value=0),
@@ -797,3 +802,26 @@ async def test_registry_diff_waits_for_the_spool_load(
         assert not diffed()
         release.set()
         await _wait_for(diffed)
+
+
+async def test_exported_event_types_follow_the_options(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Changing the option takes effect without a reload; unloading stops the export."""
+    db.create_pool.side_effect = OSError("Connection refused")  # keep everything queued
+    await _setup(hass, config_entry)
+    exporter = config_entry.runtime_data.exporter
+
+    def exported() -> list[str]:
+        return [e.event_type for e in exporter._queue if isinstance(e, BusEvent)]
+
+    hass.bus.async_fire("doorbell")
+    assert exported() == []
+    options = {**config_entry.options, "exported_event_types": ["doorbell"]}
+    hass.config_entries.async_update_entry(config_entry, options=options)
+    await hass.async_block_till_done()
+    hass.bus.async_fire("doorbell")
+    assert exported() == ["doorbell"]
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    assert "doorbell" not in hass.bus.async_listeners()

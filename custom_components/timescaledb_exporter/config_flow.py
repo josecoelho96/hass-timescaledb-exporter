@@ -33,9 +33,11 @@ from .const import (
     CONF_DATABASE,
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
+    CONF_EXPORTED_EVENT_TYPES,
     CONF_FLUSH_INTERVAL,
     CONF_IGNORE_STARTUP_UNAVAILABLE,
     CONF_RETENTION_DAILY_DAYS,
+    CONF_RETENTION_EVENTS_DAYS,
     CONF_RETENTION_HOURLY_DAYS,
     CONF_RETENTION_RAW_DAYS,
     CONF_SPOOL_MAX_MB,
@@ -47,6 +49,7 @@ from .const import (
     DEFAULT_IGNORE_STARTUP_UNAVAILABLE,
     DEFAULT_PORT,
     DEFAULT_RETENTION_DAILY_DAYS,
+    DEFAULT_RETENTION_EVENTS_DAYS,
     DEFAULT_RETENTION_HOURLY_DAYS,
     DEFAULT_RETENTION_RAW_DAYS,
     DEFAULT_SPOOL_MAX_MB,
@@ -56,6 +59,7 @@ from .const import (
     MIN_BATCH_SIZE,
     MIN_SPOOL_MAX_MB,
 )
+from .events import invalid_event_types
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -261,7 +265,21 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
+        placeholders = {"event_types": ""}
         if user_input is not None:
+            submitted = dict(user_input)
+            event_types = list(
+                dict.fromkeys(
+                    t.strip()
+                    for t in user_input.get(CONF_EXPORTED_EVENT_TYPES, "").splitlines()
+                    if t.strip()
+                )
+            )
+            user_input[CONF_EXPORTED_EVENT_TYPES] = event_types
+            if invalid := invalid_event_types(event_types):
+                errors[CONF_EXPORTED_EVENT_TYPES] = "unsupported_event_types"
+                placeholders["event_types"] = ", ".join(invalid)
             # Parse the multiline globs into a list
             raw_globs = user_input.get(CONF_EXCLUDED_ENTITY_GLOBS, "")
             user_input[CONF_EXCLUDED_ENTITY_GLOBS] = [
@@ -280,12 +298,14 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                 CONF_RETENTION_RAW_DAYS,
                 CONF_RETENTION_HOURLY_DAYS,
                 CONF_RETENTION_DAILY_DAYS,
+                CONF_RETENTION_EVENTS_DAYS,
                 CONF_CHUNK_INTERVAL_HOURS,
                 CONF_SPOOL_MAX_MB,
             ):
                 if key in user_input:
                     user_input[key] = int(user_input[key])
-            return self.async_create_entry(data=user_input)
+            if not errors:
+                return self.async_create_entry(data=user_input)
 
         current = self.config_entry.options
 
@@ -360,7 +380,27 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                         CONF_IGNORE_STARTUP_UNAVAILABLE, DEFAULT_IGNORE_STARTUP_UNAVAILABLE
                     ),
                 ): BooleanSelector(),
+                # Suggested, not a default: a default would come back when it's cleared.
+                vol.Optional(
+                    CONF_EXPORTED_EVENT_TYPES,
+                    description={
+                        "suggested_value": "\n".join(current.get(CONF_EXPORTED_EVENT_TYPES, []))
+                    },
+                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, multiline=True)),
+                vol.Optional(
+                    CONF_RETENTION_EVENTS_DAYS,
+                    default=current.get(CONF_RETENTION_EVENTS_DAYS, DEFAULT_RETENTION_EVENTS_DAYS),
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0, max=3650, step=1, mode=NumberSelectorMode.BOX)
+                ),
             }
         )
+        if errors:
+            options_schema = self.add_suggested_values_to_schema(options_schema, submitted)
 
-        return self.async_show_form(step_id="init", data_schema=options_schema)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=options_schema,
+            errors=errors,
+            description_placeholders=placeholders,
+        )

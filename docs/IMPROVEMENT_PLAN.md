@@ -941,7 +941,7 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 
 1. **Binary states as numbers (opt-in): dropped**, replaced by item 2. The idea was to map `on/off` and the like to `1.0`/`0.0` in `state_numeric`. The existing aggregates average over events, not time, so that doesn't give duty cycles: a switch that is on for 10 minutes of an hour, with one `on` event in it, averages to 1.
 2. **Time-weighted averages: designed and built, see 9.2.** The original idea, `average(tws)` per hour, ignores the time before the first and after the last event of each hour, and is NULL for an hour with one event.
-3. **Bus event export:** option `exported_event_types` (list; default empty). Add a hypertable `ha_events(time, event_type, data JSONB, context_id, origin)`. Typical values: `automation_triggered`, `script_started`, `call_service`, `logbook_entry`.
+3. **Bus event export: designed and built, see 9.3.** Option `exported_event_types`; typical values: `automation_triggered`, `script_started`, `call_service`, `logbook_entry`.
 4. **Include filters and label filters:** `included_entity_globs`, `included_domains`, `excluded_labels`. Include filters are evaluated first, then exclusions. Label filters need the registry lookup, so cache it and refresh on registry events.
 5. **Recorder import:** service `timescaledb_exporter.import_recorder_history(start, end)`. It reads `states` and `state_attributes` from HA's recorder DB through `homeassistant.components.recorder.get_instance(hass)` (in the recorder executor) and writes with `origin = 'recorder_import'`. It's idempotent thanks to the unique constraint.
 6. **Attribute cache:** keep an LRU (10k) of attribute JSON strings known to be in the DB, and send `NULL` JSON plus a precomputed id for those. This only matters if profiling shows the attribute insert is a bottleneck. **Don't do it without measurements.**
@@ -963,6 +963,21 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 - **Known limitation:** while the exporter isn't running, the last value is carried over the gap. `ha_lifecycle` has those periods.
 - **Changing the definition:** existing installs keep the aggregate they have, since only its existence is checked. Ship a migration that only drops it (`DROP MATERIALIZED VIEW IF EXISTS ha_states_hourly_tw`): the exporter then recreates it and refills it from the raw data. History older than the raw data is lost.
 - **Cost, on the production copy** (2026-12-24; the latest 14 days, 4,430,667 rows, 1,676 entities): 6.2 s to refresh, against 73 s for the other five aggregates together; 24 MB, or 4.9 MB compressed, against 63 MB compressed for the other five. Scaled by row count to all 88M rows: about 2 minutes, 490 MB before compression and 100 MB after. Reading 14 days of hourly values for the busiest entity (142,174 rows) took 0.69 s cold and 0.02 s warm. For 40 real entities the average over the 14 days matched a direct calculation from the raw rows. The production database already has the toolkit (1.30.0).
+
+### 9.3 Bus event export (design)
+
+**Goal:** store chosen Home Assistant events, mainly to answer "what caused this state change?". Events that aren't captured can't be recovered later.
+
+**Files:** `V011__events.sql`, `events.py` (new), `db/writer.py`, `spool.py`, `db/policies.py`, `db/connection.py`, `config_flow.py`, `__init__.py`, strings, tests.
+
+- **Table** `ha_events(time, event_type, event_id, data, context_id, context_user_id, context_parent_id, origin)`, a hypertable with 7-day chunks, compressed after 7 days by `event_type`. The user and parent of the context are kept because a state row only has the context id, and they can't be recovered later.
+- **Idempotent:** events have no id, and two can share a type and a time. The exporter gives each a random `event_id` when it captures it. It travels with the event through the queue and the spool, and is part of the unique key, so retries and replays change nothing.
+- **Capture:** one listener per chosen type, changed at runtime when the options change. `state_changed`, `state_reported` and `*` are refused. The data is serialized at once, since others can change it after the event.
+- **Secrets:** values under keys that look like secrets (`password`, `token`, `code`, …) are replaced by `**REDACTED**` before the event is queued, so they reach neither the spool nor the database. Secrets in free text, such as a notification with a one-time code, can't be recognised; the option says so.
+- **The exclusion filters don't apply**, as they are for state changes. Someone who excludes the `automation` domain for its noisy states would otherwise lose the `automation_triggered` events they chose.
+- **Queue and spool:** a fourth item type, on the same write path. Under pressure, events are dropped like state changes; renames and lifecycle markers still come first.
+- **Retention:** option `retention_events_days` (default 365, 0 = forever).
+- **Stats:** `total_events` in the diagnostics. No sensor.
 
 ---
 

@@ -31,11 +31,13 @@ from ..const import (
     CONF_COMPRESSION_AFTER_DAYS,
     CONF_DATABASE,
     CONF_RETENTION_DAILY_DAYS,
+    CONF_RETENTION_EVENTS_DAYS,
     CONF_RETENTION_HOURLY_DAYS,
     CONF_RETENTION_RAW_DAYS,
     CONF_SSL,
     DEFAULT_COMPRESSION_AFTER_DAYS,
     DEFAULT_RETENTION_DAILY_DAYS,
+    DEFAULT_RETENTION_EVENTS_DAYS,
     DEFAULT_RETENTION_HOURLY_DAYS,
     DEFAULT_RETENTION_RAW_DAYS,
     DOMAIN,
@@ -43,7 +45,11 @@ from ..const import (
 )
 from .backfill import CONNECTION_ERRORS
 from .migrations.manager import MigrationManager
-from .policies import apply_compression_policy, apply_retention_policies
+from .policies import (
+    apply_compression_policy,
+    apply_events_retention,
+    apply_retention_policies,
+)
 from .serialize import json_dumps
 from .time_weighted import ensure_time_weighted
 from .writer import backoff_delay
@@ -119,6 +125,9 @@ async def apply_policies(pool: asyncpg.Pool, options: Mapping[str, Any]) -> None
         ),
         retention_daily_days=options.get(CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS),
     )
+    await apply_events_retention(
+        pool, options.get(CONF_RETENTION_EVENTS_DAYS, DEFAULT_RETENTION_EVENTS_DAYS)
+    )
     await apply_compression_policy(
         pool,
         compression_after_days=options.get(
@@ -134,6 +143,7 @@ def _policy_args(options: Mapping[str, Any]) -> tuple[Any, ...]:
         options.get(CONF_RETENTION_HOURLY_DAYS, DEFAULT_RETENTION_HOURLY_DAYS),
         options.get(CONF_RETENTION_DAILY_DAYS, DEFAULT_RETENTION_DAILY_DAYS),
         options.get(CONF_COMPRESSION_AFTER_DAYS, DEFAULT_COMPRESSION_AFTER_DAYS),
+        options.get(CONF_RETENTION_EVENTS_DAYS, DEFAULT_RETENTION_EVENTS_DAYS),
     )
 
 

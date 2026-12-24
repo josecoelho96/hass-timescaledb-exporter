@@ -223,6 +223,7 @@ async def loaded_entry(
         patch(f"{connection}.MigrationManager") as manager_cls,
         patch(f"{connection}.apply_retention_policies", AsyncMock()),
         patch(f"{connection}.apply_compression_policy", AsyncMock()),
+        patch(f"{connection}.apply_events_retention", AsyncMock()),
         patch(f"{connection}.ensure_time_weighted", AsyncMock()),
         patch.object(LegacyBackfill, "async_on_ready", AsyncMock()),
         patch.object(Housekeeping, "async_on_ready", AsyncMock()),

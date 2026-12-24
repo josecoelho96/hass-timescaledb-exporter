@@ -18,6 +18,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
   - **Time-weighted averages** — duty cycles and fair averages for sensors that report irregularly (needs the `timescaledb_toolkit` extension)
   - **Retention policies** — automatically drop old raw data while preserving aggregated summaries
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
+- **Event export** — optionally store chosen Home Assistant events, such as triggered automations and service calls, to see what caused a state change
 - **Entity metadata tracking** — domain, friendly name, unit, device class
 - **Configurable exclusions** — don't record the states of entities matching a glob pattern, or of entire domains
 - **Diagnostic sensors** — 15 individual entities (status, total writes/errors/retries/dropped/duplicates/dead-lettered/spooled/replayed, queue size, queue high watermark, last flush, spool pending, spool size, backfill progress) with proper `state_class` for HA long-term statistics
@@ -83,8 +84,10 @@ After setup, click **Configure** on the integration to adjust:
 | Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever) |
 | Keep hourly aggregates (days) | 730 | Retention for hourly summaries |
 | Keep daily aggregates (days) | 0 | Retention for daily summaries (0 = forever) |
+| Event types to export | _(empty)_ | Home Assistant events to store in `ha_events` (one per line, e.g. `automation_triggered`). See [Events](#events) |
+| Keep exported events (days) | 365 | Retention for `ha_events` (0 = forever) |
 
-Exclusions apply to state changes only: renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
+Exclusions apply to state changes only: exported events, renames, and registry data such as an entity's unique id, area and labels, are stored for every entity.
 
 ## Database Schema
 
@@ -174,6 +177,25 @@ Use the aggregate's bucket size as the interval: `'5 minutes'` for `ha_states_5m
 Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity, even if another entity uses the old id now.
 
 Renames made before upgrading to v0.2.0 aren't known, so those histories aren't linked. To link one, add a row to `ha_entity_renames` with the time of the rename, both ids and `source = 'manual'`.
+
+### Events
+
+Events are stored only for the types you list in the options. Useful ones are `automation_triggered`, `script_started` and `call_service`. State changes are always exported and can't be listed, and `*` isn't supported.
+
+`ha_events` has the columns `time`, `event_type`, `data` (JSONB), `context_id`, `context_user_id`, `context_parent_id` and `origin`. State changes share the context of what caused them:
+
+```sql
+-- What turned this light on or off today?
+SELECT s.time, s.state, e.event_type, e.data->>'name' AS name, e.data->>'service' AS service
+FROM ha_states s
+JOIN ha_events e
+  ON e.context_id = s.context_id
+ AND e.time BETWEEN s.time - INTERVAL '1 hour' AND s.time + INTERVAL '1 second'
+WHERE s.entity_id = 'light.living_room' AND s.is_state_change AND s.time >= CURRENT_DATE
+ORDER BY s.time, e.time;
+```
+
+**Privacy:** values under keys that look like secrets, such as `password`, `token` or `code`, are replaced by `**REDACTED**` and never stored. Everything else is stored as is: `call_service` includes the text of notifications, for example.
 
 ### Time-weighted averages
 

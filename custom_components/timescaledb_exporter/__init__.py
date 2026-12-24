@@ -21,6 +21,7 @@ from .const import (
     CONF_BATCH_SIZE,
     CONF_EXCLUDED_DOMAINS,
     CONF_EXCLUDED_ENTITY_GLOBS,
+    CONF_EXPORTED_EVENT_TYPES,
     CONF_FLUSH_INTERVAL,
     CONF_IGNORE_STARTUP_UNAVAILABLE,
     CONF_RETENTION_RAW_DAYS,
@@ -39,6 +40,7 @@ from .db import TimescaleExporter
 from .db.backfill import LegacyBackfill, LegacyDropRefused, drop_legacy_data
 from .db.connection import ConnectionSupervisor
 from .db.housekeeping import Housekeeping
+from .events import BusEventExporter
 from .issues import IssueMonitor
 from .lifecycle import LifecycleTracker
 from .listener import async_setup_listener
@@ -73,6 +75,7 @@ class TimescaleExporterRuntimeData:
         backfill: LegacyBackfill,
         housekeeping: Housekeeping,
         lifecycle: LifecycleTracker,
+        bus_events: BusEventExporter,
     ) -> None:
         """Initialize runtime data."""
         self.exporter = exporter
@@ -81,6 +84,7 @@ class TimescaleExporterRuntimeData:
         self.backfill = backfill
         self.housekeeping = housekeeping
         self.lifecycle = lifecycle
+        self.bus_events = bus_events
 
     @property
     def pool(self) -> asyncpg.Pool | None:
@@ -183,6 +187,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     # WP7: entity renames and registry metadata.
     registry = RegistrySync(hass, entry, exporter)
     supervisor.add_ready_callback(registry.async_on_ready)
+    bus_events = BusEventExporter(hass, exporter)  # WP9
     await exporter.start()
     entry.runtime_data = TimescaleExporterRuntimeData(
         exporter=exporter,
@@ -191,6 +196,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         backfill=backfill,
         housekeeping=housekeeping,
         lifecycle=lifecycle,
+        bus_events=bus_events,
     )
 
     # 2. Cleanup, in order: stop the supervisor, drain the writer (what it
@@ -258,6 +264,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     integration = await async_get_integration(hass, DOMAIN)
     entry.async_on_unload(async_setup_listener(hass, exporter, _ignore_initial_unavailable))
     entry.async_on_unload(registry.async_setup_listeners())
+    bus_events.async_set_types(options.get(CONF_EXPORTED_EVENT_TYPES, []))
+    entry.async_on_unload(bus_events.async_stop)
     lifecycle.async_start(str(integration.version))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
@@ -322,6 +330,8 @@ async def _async_options_updated(
     runtime.exporter.retention_raw_days = options.get(
         CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS
     )
+
+    runtime.bus_events.async_set_types(options.get(CONF_EXPORTED_EVENT_TYPES, []))
 
     # Policies are applied now if the database is ready; otherwise the next
     # migration cycle applies the current options.

@@ -25,10 +25,11 @@ import os
 import threading
 import time
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from .const import Origin
 from .db.serialize import json_dumps, serialize_attributes
-from .db.writer import EntityRename, LifecycleEvent, QueueItem, StateChange
+from .db.writer import BusEvent, EntityRename, LifecycleEvent, QueueItem, StateChange
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -42,6 +43,7 @@ SEGMENT_SUFFIX = ".jsonl"
 KIND_STATE = "s"
 KIND_LIFECYCLE = "l"
 KIND_RENAME = "r"
+KIND_EVENT = "b"
 
 
 def spool_directory(hass: HomeAssistant, entry_id: str) -> str:
@@ -84,6 +86,20 @@ def encode_item(item: QueueItem) -> str:
                 "src": item.source,
             }
         )
+    if isinstance(item, BusEvent):
+        return _dump_line(
+            {
+                "k": KIND_EVENT,
+                "t": item.time.isoformat(),
+                "ev": item.event_type,
+                "id": item.event_id,
+                "d": item.data,
+                "c": item.context_id,
+                "cu": item.context_user_id,
+                "cp": item.context_parent_id,
+                "o": item.origin,
+            }
+        )
     record: dict[str, Any] = {
         "k": KIND_STATE,
         "t": item.time.isoformat(),
@@ -108,7 +124,7 @@ def decode_item(line: str) -> QueueItem:
     if not isinstance(record, dict):
         raise ValueError("record is not an object")
     kind = record.get("k")
-    if kind not in (KIND_STATE, KIND_LIFECYCLE, KIND_RENAME):
+    if kind not in (KIND_STATE, KIND_LIFECYCLE, KIND_RENAME, KIND_EVENT):
         raise ValueError(f"unsupported record kind {kind!r}")
     when = datetime.fromisoformat(record["t"])
     if when.tzinfo is None:
@@ -117,6 +133,8 @@ def decode_item(line: str) -> QueueItem:
         return _decode_lifecycle(when, record)
     if kind == KIND_RENAME:
         return _decode_rename(when, record)
+    if kind == KIND_EVENT:
+        return _decode_event(when, record)
     entity_id = record["e"]
     if not isinstance(entity_id, str) or not entity_id:
         raise ValueError("missing entity_id")
@@ -165,6 +183,19 @@ def _decode_rename(when: datetime, record: dict[str, Any]) -> EntityRename:
         unique_id=_optional_text(record, "u"),
         platform=_optional_text(record, "p"),
         source=_required_text(record, "src"),
+    )
+
+
+def _decode_event(when: datetime, record: dict[str, Any]) -> BusEvent:
+    return BusEvent(
+        time=when,
+        event_type=_required_text(record, "ev"),
+        event_id=str(UUID(_required_text(record, "id"))),
+        data=_optional_text(record, "d"),
+        context_id=_optional_text(record, "c"),
+        context_user_id=_optional_text(record, "cu"),
+        context_parent_id=_optional_text(record, "cp"),
+        origin=_optional_text(record, "o"),
     )
 
 
