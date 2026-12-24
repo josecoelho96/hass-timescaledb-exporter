@@ -45,6 +45,7 @@ from .backfill import CONNECTION_ERRORS
 from .migrations.manager import MigrationManager
 from .policies import apply_compression_policy, apply_retention_policies
 from .serialize import json_dumps
+from .time_weighted import ensure_time_weighted
 from .writer import backoff_delay
 
 if TYPE_CHECKING:
@@ -326,6 +327,12 @@ class ConnectionSupervisor:
             break
         self._unreachable_since = None
         self._set_state(SupervisorState.MIGRATING)
+
+        # Optional, so a failure only means that it's tried again on the next connection.
+        try:
+            await ensure_time_weighted(pool)
+        except Exception:
+            _LOGGER.warning("Failed to set up the time-weighted averages", exc_info=True)
 
         # Options saved while this runs are skipped by the options listener
         # (not READY yet), so apply again until what's applied is current.

@@ -58,6 +58,10 @@ All notable changes to this project will be documented in this file.
   - New **Repairs** issues: `db_unreachable`, when the database has been unreachable for 5 minutes (also if it has been since startup), and `spool_near_full`, when the disk spool reaches 80 % of its size limit (cleared below 50 %).
   - Diagnostics include all writer stats, the disk spool, the backfill progress, the number of dead letters and entity renames, and the latest 5 lifecycle events. A query that fails is reported without hiding the others. The spool's corrupt record count moved from `exporter` to the new `spool` section.
   - Grafana dashboard: lifecycle events show as annotations (a database outage as a region). The entity panels follow renames, and the entity list no longer offers old ids of renamed entities. The state change panels no longer count attribute-only updates.
+- **Time-weighted averages** — WP9 of the v0.2.0 plan:
+  - New SQL function `ha_time_weighted(entity_id, from, to, bucket)`: averages weighted by how long each value lasted, and the share of time that on/off entities, covers, locks and people were on, open, locked or home. It fills hours without events, leaves out unavailable time (reported as `known_fraction`) and follows renames. See the README.
+  - It reads the new continuous aggregate `ha_states_hourly_tw`, which covers existing raw data too and follows the hourly retention option.
+  - Needs the `timescaledb_toolkit` extension, which the exporter creates if it's available and the database user may do so. Without it, everything else works as before.
 
 ### Fixed
 

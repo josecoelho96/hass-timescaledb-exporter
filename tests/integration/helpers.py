@@ -101,6 +101,8 @@ async def clean_db(dsn: str) -> None:
 
         await conn.execute("DROP VIEW IF EXISTS ha_states_with_attributes CASCADE")
 
+        await conn.execute("DROP MATERIALIZED VIEW IF EXISTS ha_states_hourly_tw CASCADE")
+
         # Drop continuous aggregates top-down (CASCADE removes their policies),
         # both the v2 ones and the *_legacy ones renamed by V008.
         for suffix in ("", "_legacy"):
@@ -124,7 +126,11 @@ async def clean_db(dsn: str) -> None:
             "schema_migrations",
         ):
             await conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
-        for function in ("ha_entity_id_history(text)", "ha_current_entity_id(text)"):
+        for function in (
+            "ha_time_weighted(text, timestamptz, timestamptz, interval)",
+            "ha_entity_id_history(text)",
+            "ha_current_entity_id(text)",
+        ):
             await conn.execute(f"DROP FUNCTION IF EXISTS {function} CASCADE")
     finally:
         await conn.close()
