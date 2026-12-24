@@ -60,7 +60,34 @@
   "fiscalYearStartMonth": 0,
   "refresh": "30s",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
+        "enable": true,
+        "iconColor": "orange",
+        "name": "Lifecycle",
+        "target": {
+          "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(started, time) AS \"time\", CASE WHEN started IS NOT NULL THEN time END AS \"timeend\", event || COALESCE(' (Home Assistant ' || ha_version || ')', '') AS \"text\", event AS \"tags\" FROM (SELECT time, event, ha_version, CASE WHEN event = 'db_outage' THEN (detail->>'from')::timestamptz END AS started FROM ha_lifecycle) l WHERE time >= $__timeFrom() AND COALESCE(started, time) <= $__timeTo() ORDER BY 1;",
+          "format": "table",
+          "refId": "Anno"
+        }
+      }
+    ]
+  },
   "time": {
     "from": "now-24h",
     "to": "now"
@@ -88,14 +115,14 @@
           "type": "grafana-postgresql-datasource",
           "uid": "${datasource}"
         },
-        "definition": "SELECT entity_id FROM ha_entity_metadata WHERE last_seen IS NOT NULL ORDER BY entity_id",
+        "definition": "SELECT entity_id FROM ha_entity_metadata WHERE renamed_to IS NULL AND (last_seen IS NOT NULL OR entity_id IN (SELECT new_entity_id FROM ha_entity_renames)) ORDER BY entity_id",
         "hide": 0,
         "includeAll": false,
         "label": "Entity",
         "multi": false,
         "name": "entity_id",
         "options": [],
-        "query": "SELECT entity_id FROM ha_entity_metadata WHERE last_seen IS NOT NULL ORDER BY entity_id",
+        "query": "SELECT entity_id FROM ha_entity_metadata WHERE renamed_to IS NULL AND (last_seen IS NOT NULL OR entity_id IN (SELECT new_entity_id FROM ha_entity_renames)) ORDER BY entity_id",
         "refresh": 2,
         "regex": "",
         "skipUrlSync": false,
@@ -230,7 +257,7 @@
       "targets": [
         {
           "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
-          "rawSql": "SELECT CASE WHEN SUM(before_compression_total_bytes) > 0 THEN 1.0 - (SUM(after_compression_total_bytes)::float / SUM(before_compression_total_bytes)::float) ELSE 0 END AS ratio FROM timescaledb_information.compressed_chunk_stats WHERE hypertable_name = 'ha_states';",
+          "rawSql": "SELECT CASE WHEN SUM(before_compression_total_bytes) > 0 THEN 1.0 - (SUM(after_compression_total_bytes)::float / SUM(before_compression_total_bytes)::float) ELSE 0 END AS ratio FROM hypertable_compression_stats('ha_states');",
           "format": "table",
           "refId": "A"
         }
@@ -269,7 +296,7 @@
       "targets": [
         {
           "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
-          "rawSql": "SELECT COUNT(*) AS changes FROM ha_states WHERE time > NOW() - INTERVAL '24 hours';",
+          "rawSql": "SELECT COUNT(*) AS changes FROM ha_states WHERE time > NOW() - INTERVAL '24 hours' AND is_state_change IS NOT FALSE;",
           "format": "table",
           "refId": "A"
         }
@@ -308,7 +335,7 @@
       "targets": [
         {
           "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
-          "rawSql": "SELECT time AS \"time\", state_numeric AS \"value\" FROM ha_states WHERE entity_id = '$entity_id' AND state_numeric IS NOT NULL AND $__timeFilter(time) ORDER BY time;",
+          "rawSql": "SELECT s.time AS \"time\", s.state_numeric AS \"value\" FROM ha_entity_id_history('$entity_id') h JOIN ha_states s ON s.entity_id = h.entity_id AND s.time >= h.valid_from AND s.time < h.valid_to WHERE s.state_numeric IS NOT NULL AND $__timeFilter(s.time) ORDER BY s.time;",
           "format": "table",
           "refId": "A"
         }
@@ -360,7 +387,7 @@
       "targets": [
         {
           "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
-          "rawSql": "SELECT bucket AS \"time\", avg_value, min_value, max_value FROM ha_states_hourly WHERE entity_id = '$entity_id' AND $__timeFilter(bucket) ORDER BY bucket;",
+          "rawSql": "SELECT bucket AS \"time\", SUM(sum_value) / SUM(sample_count) AS avg_value, MIN(min_value) AS min_value, MAX(max_value) AS max_value FROM (SELECT DISTINCT s.* FROM ha_entity_id_history('$entity_id') h JOIN ha_states_hourly s ON s.entity_id = h.entity_id AND s.bucket > h.valid_from - INTERVAL '1 hour' AND s.bucket < h.valid_to WHERE $__timeFilter(s.bucket)) b GROUP BY bucket ORDER BY bucket;",
           "format": "table",
           "refId": "A"
         }
@@ -437,7 +464,7 @@
       "targets": [
         {
           "datasource": { "type": "grafana-postgresql-datasource", "uid": "${datasource}" },
-          "rawSql": "SELECT entity_id, COUNT(*) AS changes FROM ha_states WHERE time > NOW() - INTERVAL '24 hours' GROUP BY entity_id ORDER BY changes DESC LIMIT 20;",
+          "rawSql": "SELECT entity_id, COUNT(*) AS changes FROM ha_states WHERE time > NOW() - INTERVAL '24 hours' AND is_state_change IS NOT FALSE GROUP BY entity_id ORDER BY changes DESC LIMIT 20;",
           "format": "table",
           "refId": "A"
         }

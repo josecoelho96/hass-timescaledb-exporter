@@ -327,6 +327,7 @@ class TimescaleExporter:
         self._drop_warned = False
         # When the writer entered DISCONNECTED, and total_spooled at that moment.
         self._outage_since: datetime | None = None
+        self._outage_started: float | None = None  # the same moment, monotonic
         self._outage_spooled_before = 0
 
         # entity_id -> (friendly_name, unit, device_class, is_numeric)
@@ -354,6 +355,16 @@ class TimescaleExporter:
     def is_healthy(self) -> bool:
         """Return True if the last write succeeded."""
         return self.state == WriterState.CONNECTED
+
+    @property
+    def disconnected_for(self) -> float | None:
+        """Return the seconds since the writer became DISCONNECTED, or None.
+
+        Counts until a write succeeds again, or a new pool is supplied.
+        """
+        if self._outage_started is None:
+            return None
+        return time.monotonic() - self._outage_started
 
     @property
     def _can_write(self) -> bool:
@@ -487,6 +498,7 @@ class TimescaleExporter:
             # Nobody will see this outage end: record it with an open end.
             leftover.append(self._outage_marker(self._outage_since, None))
             self._outage_since = None
+            self._outage_started = None
         # Cancelling the flush loop can skip the stats update after a spool
         # operation that already finished in the executor (a replayed segment
         # deleted, for example); bring the stats up to date.
@@ -854,10 +866,12 @@ class TimescaleExporter:
         _LOGGER.log(level, "TimescaleDB writer state: %s -> %s", old, new_state)
         if new_state == WriterState.DISCONNECTED and self._outage_since is None:
             self._outage_since = datetime.now(UTC)
+            self._outage_started = time.monotonic()
             self._outage_spooled_before = self.stats.total_spooled
         elif new_state == WriterState.CONNECTED and self._outage_since is not None:
             self.enqueue(self._outage_marker(self._outage_since, datetime.now(UTC)))
             self._outage_since = None
+            self._outage_started = None
 
     def _outage_marker(self, since: datetime, until: datetime | None) -> LifecycleEvent:
         """Return the db_outage marker of an outage (``until`` None: still going on)."""

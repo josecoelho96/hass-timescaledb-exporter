@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping
 import contextlib
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 import asyncpg
@@ -40,6 +41,7 @@ from ..const import (
     DOMAIN,
     SupervisorState,
 )
+from .backfill import CONNECTION_ERRORS
 from .migrations.manager import MigrationManager
 from .policies import apply_compression_policy, apply_retention_policies
 from .serialize import json_dumps
@@ -158,6 +160,8 @@ class ConnectionSupervisor:
         self._entry = entry
         self._exporter = exporter
         self.state = SupervisorState.CONNECTING
+        # Since when the database can't be reached (None: it can, as far as known).
+        self._unreachable_since: float | None = time.monotonic()
         self.pool: asyncpg.Pool | None = None
         self._remigrate = asyncio.Event()
         self._ready = asyncio.Event()
@@ -206,6 +210,16 @@ class ConnectionSupervisor:
         if self.state == SupervisorState.READY and not self._remigrate.is_set():
             _LOGGER.warning("A TimescaleDB table is missing; re-running migrations")
             self._remigrate.set()
+
+    @property
+    def unreachable_for(self) -> float | None:
+        """Return for how many seconds connecting has failed or not finished, or None.
+
+        Covers CONNECTING, and migrations that fail because the database went away.
+        """
+        if self._unreachable_since is None:
+            return None
+        return time.monotonic() - self._unreachable_since
 
     async def wait_ready(self) -> asyncpg.Pool:
         """Wait until the supervisor is READY and return the pool."""
@@ -289,6 +303,10 @@ class ConnectionSupervisor:
             try:
                 applied = await MigrationManager(pool).migrate()
             except Exception as err:
+                if not isinstance(err, CONNECTION_ERRORS):
+                    self._unreachable_since = None
+                elif self._unreachable_since is None:
+                    self._unreachable_since = time.monotonic()
                 attempt += 1
                 delay = backoff_delay(attempt)
                 if _is_auth_error(err):
@@ -306,6 +324,7 @@ class ConnectionSupervisor:
             if applied:
                 _LOGGER.info("Applied %d database migration(s)", applied)
             break
+        self._unreachable_since = None
         self._set_state(SupervisorState.MIGRATING)
 
         # Options saved while this runs are skipped by the options listener
@@ -355,6 +374,8 @@ class ConnectionSupervisor:
         if new_state == self.state:
             return
         old, self.state = self.state, new_state
+        connecting = new_state == SupervisorState.CONNECTING
+        self._unreachable_since = time.monotonic() if connecting else None
         _LOGGER.debug("TimescaleDB supervisor state: %s -> %s", old, new_state)
         if old == SupervisorState.AUTH_FAILED:
             _LOGGER.warning("TimescaleDB accepted the credentials again")

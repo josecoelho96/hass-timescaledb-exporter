@@ -360,7 +360,8 @@ async def test_snapshot_keeps_aggregates_older_than_the_raw_data(
     await migrated.execute("SELECT drop_chunks('ha_states', $1::timestamptz)", now - timedelta(30))
     count = "SELECT count(*) FROM ha_states_daily WHERE entity_id = 'sensor.history'"
     before = await migrated.fetchval(count)
-    assert before >= 60
+    # Just after midnight UTC, yesterday's bucket isn't refreshed yet (REFRESH_END_LAG).
+    assert before >= 59
 
     for entity_id, days in (("sensor.ancient", 50), ("sensor.old", 20)):
         when = now - timedelta(days=days)

@@ -52,9 +52,17 @@ All notable changes to this project will be documented in this file.
   - Renames made while the exporter wasn't running are detected when it next connects, by comparing the entity registry with the stored unique ids (`source = 'registry_diff'`). They get the time the exporter last stopped, which is approximate. Renames made before this upgrade aren't known (the README says how to add one).
   - New SQL functions `ha_entity_id_history(entity_id)`, to query an entity's history across renames (see the README), and `ha_current_entity_id(entity_id)`.
   - `ha_entity_metadata` has new columns from the entity registry: `unique_id`, `platform`, `device_id`, `area_id`, `area_name` (the entity's area, or else its device's), `labels`, `renamed_to` and `removed_at`. They are synced for all registry entries on every connection, and within seconds of a change to an entity, a device's area or an area's name. Entities removed while the exporter wasn't running are marked on the next connection. The table therefore now also has rows for registry entities that never had a state exported, including disabled and excluded ones: the exclusion options apply to state changes only. Their `first_seen` and `last_seen` are empty, and the dashboard and diagnostics don't count or list them.
+- **Observability** — WP8 of the v0.2.0 plan:
+  - The status sensor is now an enum sensor with the states `starting`, `migrating`, `ok`, `retrying`, `disconnected`, `auth_failed` and `error`, and the attributes `backfill_phase` and `spool_pending`. `error` now means that rows were moved to `ha_dead_letter` since the last poll; errors that are being retried show as `retrying`. If the database can't be reached at startup, the status changes from `starting` to `disconnected` after 60 s.
+  - New sensors: total duplicates, total dead-lettered, total spooled, total replayed, spool pending, spool size (MiB) and backfill progress (%).
+  - New **Repairs** issues: `db_unreachable`, when the database has been unreachable for 5 minutes (also if it has been since startup), and `spool_near_full`, when the disk spool reaches 80 % of its size limit (cleared below 50 %).
+  - Diagnostics include all writer stats, the disk spool, the backfill progress, the number of dead letters and entity renames, and the latest 5 lifecycle events. A query that fails is reported without hiding the others. The spool's corrupt record count moved from `exporter` to the new `spool` section.
+  - Grafana dashboard: lifecycle events show as annotations (a database outage as a region). The entity panels follow renames, and the entity list no longer offers old ids of renamed entities. The state change panels no longer count attribute-only updates.
 
 ### Fixed
 
+- The status sensor never showed `error` in Home Assistant: each poll cleared it before the state was read.
+- The Grafana "Compression Ratio" panel and the compression stats in the diagnostics work again on current TimescaleDB versions, which no longer have the view they used.
 - Refreshing the continuous aggregates after replaying the disk spool no longer reaches back past the raw data retention, which would have emptied older aggregate rows.
 - Refreshing the continuous aggregates no longer fails and retries when the period to refresh ends with less than a whole day ("refresh window too small").
 - The disk spool keeps lifecycle markers when its size limit makes it delete the oldest segment.

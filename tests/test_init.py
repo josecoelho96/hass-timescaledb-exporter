@@ -5,22 +5,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.timescaledb_exporter.const import (
     DOMAIN,
+    ISSUE_DB_UNREACHABLE,
     SupervisorState,
     WriterState,
 )
 from custom_components.timescaledb_exporter.db.sql import (
+    DIAG_DEAD_LETTERS_SQL,
     SELECT_REGISTRY_IDS_SQL,
     UPSERT_REGISTRY_METADATA_SQL,
     WRITE_STATES_SQL,
@@ -618,8 +622,116 @@ async def test_diagnostics_without_pool(
     assert diag["exporter"]["spool_pending"] == 0
     assert diag["exporter"]["total_spooled"] == 0
     assert diag["pool"] is None
+    assert diag["spool"]["segments"] == 0
+    assert diag["spool"]["pending"] == 0
+    assert diag["backfill"] == {
+        "phase": None,
+        "progress": None,
+        "running": False,
+        "gave_up": False,
+    }
     assert "not connected" in diag["database"]["error"]
     assert diag["config_entry"]["password"] == "**REDACTED**"
+
+
+async def test_diagnostics_survive_a_failing_query(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_conn: AsyncMock
+) -> None:
+    """One failing query is reported and doesn't hide the other results."""
+    await _setup(hass, config_entry)
+    await _wait_for(lambda: config_entry.runtime_data.pool is not None)
+
+    async def fetchval(sql, *args, **kwargs):
+        if sql == DIAG_DEAD_LETTERS_SQL:
+            raise asyncpg.UndefinedTableError("no such table")
+        return 3
+
+    mock_conn.fetchval.side_effect = fetchval
+    diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert diag["database"]["entity_renames"] == 3
+    assert "no such table" in diag["database"]["errors"]["dead_letters"]
+    assert "error" not in diag["database"]
+
+    mock_conn.fetchval.side_effect = ConnectionResetError("gone")
+    diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert list(diag["database"]) == ["error"]
+
+    # Login errors quote the username, which is redacted elsewhere.
+    mock_conn.fetchval.side_effect = asyncpg.InvalidPasswordError(
+        'password authentication failed for user "postgres"'
+    )
+    diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert 'user "**REDACTED**"' in diag["database"]["errors"]["schema_version"]
+    assert "postgres" not in str(diag["database"])
+
+
+async def test_diagnostics_give_up_on_a_stalled_database(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_conn: AsyncMock
+) -> None:
+    """All queries share one time limit."""
+    await _setup(hass, config_entry)
+    await _wait_for(lambda: config_entry.runtime_data.pool is not None)
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    mock_conn.fetchval.side_effect = hang
+    with patch("custom_components.timescaledb_exporter.diagnostics.TOTAL_TIMEOUT", 0.05):
+        async with asyncio.timeout(5):
+            diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert diag["database"] == {"error": "TimeoutError: "}
+
+
+async def test_outage_during_migration_counts_as_unreachable(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The time counts from the first failed attempt until the database answers."""
+    db.migrate.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    supervisor = config_entry.runtime_data.supervisor
+    await _wait_for(lambda: db.migrate.await_count > 1)
+    assert supervisor.state is SupervisorState.MIGRATING
+    since = supervisor._unreachable_since
+    assert since is not None
+    attempts = db.migrate.await_count
+    await _wait_for(lambda: db.migrate.await_count > attempts)
+    assert supervisor._unreachable_since == since  # not restarted by each attempt
+
+    db.migrate.side_effect = asyncpg.PostgresSyntaxError("a broken migration")
+    await _wait_for(lambda: supervisor.unreachable_for is None)
+    db.migrate.side_effect = None
+    await _wait_for(lambda: supervisor.state is SupervisorState.READY)
+    assert supervisor.unreachable_for is None
+
+
+# ── Status and Repairs issues (WP8) ──────────────────────────────────────────
+
+
+async def test_status_sensor_and_unreachable_issue(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """With the DB down since startup, status and issue say so; unloading clears the issue."""
+    db.create_pool.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{config_entry.entry_id}_status"
+    )
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is not None and state.state == "starting"
+
+    config_entry.runtime_data.supervisor._unreachable_since -= 301
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state is not None and state.state == "disconnected"
+    issues = ir.async_get(hass)
+    issue = issues.async_get_issue(DOMAIN, ISSUE_DB_UNREACHABLE)
+    assert issue is not None and issue.severity is ir.IssueSeverity.ERROR
+
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert issues.async_get_issue(DOMAIN, ISSUE_DB_UNREACHABLE) is None
 
 
 # ── Entity registry (WP7) ────────────────────────────────────────────────────
