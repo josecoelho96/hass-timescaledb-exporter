@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -24,6 +26,13 @@ def isolated_spool_directory(tmp_path):
         yield spool_dir
 
 
+class _Acquire(AsyncMock):
+    """What Pool.acquire() returns: a context manager that can also be awaited."""
+
+    def __await__(self) -> Generator[Any, None, Any]:
+        return self.__aenter__().__await__()
+
+
 @pytest.fixture
 def mock_pool() -> MagicMock:
     """Return a mock asyncpg pool."""
@@ -40,7 +49,7 @@ def mock_pool() -> MagicMock:
     mock_conn.close = AsyncMock()
 
     # Context manager for pool.acquire()
-    ctx = AsyncMock()
+    ctx = _Acquire()
     ctx.__aenter__ = AsyncMock(return_value=mock_conn)
     ctx.__aexit__ = AsyncMock(return_value=False)
     pool.acquire.return_value = ctx

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+import gc
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import asyncpg
 import pytest
@@ -17,6 +21,7 @@ from custom_components.timescaledb_exporter.const import (
     ISSUE_LEGACY_DATA_READY_TO_DROP,
     WriterState,
 )
+from custom_components.timescaledb_exporter.db import backfill as backfill_module
 from custom_components.timescaledb_exporter.db.backfill import (
     LegacyBackfill,
     LegacyDropRefused,
@@ -31,7 +36,7 @@ from custom_components.timescaledb_exporter.db.housekeeping import (
 from custom_components.timescaledb_exporter.db.migrations.manager import MigrationManager
 from custom_components.timescaledb_exporter.db.sql import LEGACY_CAGGS
 
-from .helpers import migrate, pause_policy_jobs
+from .helpers import OUTAGE_POOL, OutageProxy, migrate, pause_policy_jobs
 from .test_db_integration import V2_CAGGS, migrate_up_to, past_hour, refresh_cagg
 
 pytestmark = pytest.mark.integration
@@ -268,6 +273,103 @@ async def test_backfill_skips_while_another_holds_the_lock(
     async with db_pool.acquire() as conn:
         progress = await read_progress(conn)
         assert progress is not None and progress.lower_bound is None
+
+
+@pytest.fixture
+async def loop_errors() -> AsyncIterator[list[dict[str, Any]]]:
+    """Collect what Home Assistant would log as "Error doing job"."""
+    loop = asyncio.get_running_loop()
+    errors: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    yield errors
+    loop.set_exception_handler(previous)
+
+
+async def wait_for_slow_copy(pool: asyncpg.Pool) -> None:
+    """Wait until another connection runs the slow copy."""
+    async with asyncio.timeout(10):
+        while not await pool.fetchval(SLOW_COPY_SQL):  # noqa: ASYNC110 - polling the server
+            await asyncio.sleep(0.02)
+
+
+SLOW_COPY_SQL = (
+    "SELECT COUNT(*) FROM pg_stat_activity "
+    "WHERE state = 'active' AND query LIKE '%/* slow copy */%' AND pid <> pg_backend_pid()"
+)
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_stopping_during_a_copy_is_clean(
+    db_pool: asyncpg.Pool,
+    tmp_path: Path,
+    base: datetime,
+    issues: Any,
+    loop_errors: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    cancels: int,
+) -> None:
+    """No error is logged, and the server stops the copy and frees the lock (D8)."""
+    await seed_legacy(db_pool, tmp_path, base)
+    slow = "SELECT /* slow copy */ pg_sleep(30), $1::timestamptz, $2::timestamptz"
+    with monkeypatch.context() as patched:
+        patched.setattr(backfill_module, "BACKFILL_COPY_WINDOW_SQL", slow)
+        task = asyncio.create_task(make_backfill().run(db_pool))
+        await wait_for_slow_copy(db_pool)
+        for _ in range(cancels):  # Home Assistant can cancel it too, during the rollback
+            task.cancel()
+            await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not await db_pool.fetchval(SLOW_COPY_SQL)
+
+    # A backfill that starts right away isn't locked out.
+    resumed = make_backfill()
+    await resumed.run(db_pool)
+    assert resumed.backfill_phase == "done"
+    gc.collect()  # reports exceptions nobody retrieved
+    await asyncio.sleep(0)
+    assert loop_errors == []
+
+
+async def test_losing_the_database_while_stopping_is_clean(
+    db_pool: asyncpg.Pool,
+    timescaledb_dsn: str,
+    issues: Any,
+    loop_errors: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connection drops while the stopped backfill hands it back."""
+    url = urlsplit(timescaledb_dsn)
+    proxy = OutageProxy(url.hostname or "127.0.0.1", url.port or 5432)
+    await proxy.start()
+    dsn = url._replace(netloc=f"{url.username}:{url.password}@127.0.0.1:{proxy.port}").geturl()
+    pool = await asyncpg.create_pool(dsn, **OUTAGE_POOL)
+    # Make the reset that a returned connection gets slow enough to stop in.
+    monkeypatch.setattr(asyncpg.Connection, "get_reset_query", lambda self: "SELECT pg_sleep(3)")
+    backfill = make_backfill()
+    started = asyncio.Event()
+
+    async def nothing_to_do(conn: asyncpg.Connection) -> None:
+        started.set()
+
+    monkeypatch.setattr(backfill, "_backfill", nothing_to_do)
+    try:
+        task = asyncio.create_task(backfill.run(pool))
+        await started.wait()
+        await asyncio.wait({task}, timeout=0.5)
+        task.cancel()
+        proxy.cut()
+        await asyncio.wait({task}, timeout=5)
+        assert task.done()
+        del task
+        await asyncio.sleep(0.1)
+        gc.collect()
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        pool.terminate()
+        await proxy.close()
 
 
 async def test_backfill_copies_only_inside_retention(
