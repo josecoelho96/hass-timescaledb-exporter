@@ -45,7 +45,7 @@ def mock_entry() -> MagicMock:
     runtime = MagicMock()
     runtime.exporter = exporter
     runtime.supervisor.state = SupervisorState.READY
-    runtime.supervisor.connecting_for = None
+    runtime.supervisor.unreachable_for = None
     runtime.spool.pending_records = 0
     runtime.spool.size_bytes = 0
     runtime.backfill.backfill_phase = None
@@ -86,11 +86,12 @@ class TestStatusSensor:
         assert sensor.native_value == "ok"
 
     @pytest.mark.parametrize(
-        ("supervisor", "connecting_for", "writer", "expected"),
+        ("supervisor", "unreachable_for", "writer", "expected"),
         [
             (SupervisorState.CONNECTING, 5, WriterState.STARTING, "starting"),
             (SupervisorState.CONNECTING, 60, WriterState.STARTING, "disconnected"),
             (SupervisorState.MIGRATING, None, WriterState.STARTING, "migrating"),
+            (SupervisorState.MIGRATING, 60, WriterState.STARTING, "disconnected"),
             (SupervisorState.AUTH_FAILED, None, WriterState.STARTING, "auth_failed"),
             (SupervisorState.READY, None, WriterState.STARTING, "starting"),
             (SupervisorState.READY, None, WriterState.CONNECTED, "ok"),
@@ -99,11 +100,11 @@ class TestStatusSensor:
         ],
     )
     def test_state_from_supervisor_and_writer(
-        self, mock_entry: MagicMock, supervisor, connecting_for, writer, expected: str
+        self, mock_entry: MagicMock, supervisor, unreachable_for, writer, expected: str
     ) -> None:
         runtime = mock_entry.runtime_data
         runtime.supervisor.state = supervisor
-        runtime.supervisor.connecting_for = connecting_for
+        runtime.supervisor.unreachable_for = unreachable_for
         runtime.exporter.state = writer
         assert TimescaleDBExporterStatusSensor(mock_entry).native_value == expected
 

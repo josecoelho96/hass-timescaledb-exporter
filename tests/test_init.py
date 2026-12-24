@@ -656,6 +656,53 @@ async def test_diagnostics_survive_a_failing_query(
     diag = await async_get_config_entry_diagnostics(hass, config_entry)
     assert list(diag["database"]) == ["error"]
 
+    # Login errors quote the username, which is redacted elsewhere.
+    mock_conn.fetchval.side_effect = asyncpg.InvalidPasswordError(
+        'password authentication failed for user "postgres"'
+    )
+    diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert 'user "**REDACTED**"' in diag["database"]["errors"]["schema_version"]
+    assert "postgres" not in str(diag["database"])
+
+
+async def test_diagnostics_give_up_on_a_stalled_database(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_conn: AsyncMock
+) -> None:
+    """All queries share one time limit."""
+    await _setup(hass, config_entry)
+    await _wait_for(lambda: config_entry.runtime_data.pool is not None)
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    mock_conn.fetchval.side_effect = hang
+    with patch("custom_components.timescaledb_exporter.diagnostics.TOTAL_TIMEOUT", 0.05):
+        async with asyncio.timeout(5):
+            diag = await async_get_config_entry_diagnostics(hass, config_entry)
+    assert diag["database"] == {"error": "TimeoutError: "}
+
+
+async def test_outage_during_migration_counts_as_unreachable(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The time counts from the first failed attempt until the database answers."""
+    db.migrate.side_effect = OSError("Connection refused")
+    await _setup(hass, config_entry)
+    supervisor = config_entry.runtime_data.supervisor
+    await _wait_for(lambda: db.migrate.await_count > 1)
+    assert supervisor.state is SupervisorState.MIGRATING
+    since = supervisor._unreachable_since
+    assert since is not None
+    attempts = db.migrate.await_count
+    await _wait_for(lambda: db.migrate.await_count > attempts)
+    assert supervisor._unreachable_since == since  # not restarted by each attempt
+
+    db.migrate.side_effect = asyncpg.PostgresSyntaxError("a broken migration")
+    await _wait_for(lambda: supervisor.unreachable_for is None)
+    db.migrate.side_effect = None
+    await _wait_for(lambda: supervisor.state is SupervisorState.READY)
+    assert supervisor.unreachable_for is None
+
 
 # ── Status and Repairs issues (WP8) ──────────────────────────────────────────
 
@@ -673,7 +720,7 @@ async def test_status_sensor_and_unreachable_issue(
     state = hass.states.get(entity_id)
     assert state is not None and state.state == "starting"
 
-    config_entry.runtime_data.supervisor._connecting_since -= 301
+    config_entry.runtime_data.supervisor._unreachable_since -= 301
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
     await hass.async_block_till_done()
     state = hass.states.get(entity_id)

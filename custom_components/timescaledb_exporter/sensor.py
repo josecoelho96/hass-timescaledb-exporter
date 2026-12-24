@@ -179,10 +179,10 @@ def _connection_status(runtime: TimescaleExporterRuntimeData) -> ExporterStatus:
     supervisor, writer = runtime.supervisor, runtime.exporter
     if supervisor.state == SupervisorState.AUTH_FAILED:
         return ExporterStatus.AUTH_FAILED
+    if (supervisor.unreachable_for or 0) >= DISCONNECTED_AFTER:
+        return ExporterStatus.DISCONNECTED
     if supervisor.state == SupervisorState.MIGRATING:
         return ExporterStatus.MIGRATING
-    if (supervisor.connecting_for or 0) >= DISCONNECTED_AFTER:
-        return ExporterStatus.DISCONNECTED
     if supervisor.state != SupervisorState.READY:
         return ExporterStatus.STARTING
     return {

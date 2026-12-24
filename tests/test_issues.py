@@ -29,7 +29,7 @@ class Setup:
     def __init__(self, hass: HomeAssistant, data: dict) -> None:
         self.hass = hass
         self.exporter = SimpleNamespace(state=WriterState.CONNECTED, disconnected_for=None)
-        self.supervisor = SimpleNamespace(state=SupervisorState.READY, connecting_for=None)
+        self.supervisor = SimpleNamespace(state=SupervisorState.READY, unreachable_for=None)
         self.spool = SimpleNamespace(size_bytes=0, max_bytes=100 * MIB)
         self.monitor = IssueMonitor(
             hass,
@@ -81,14 +81,14 @@ async def test_unreachable_since_startup(setup: Setup) -> None:
     """Without a first connection the writer is never DISCONNECTED."""
     setup.exporter.state = WriterState.STARTING
     setup.supervisor.state = SupervisorState.CONNECTING
-    setup.supervisor.connecting_for = 299
+    setup.supervisor.unreachable_for = 299
     assert setup.check(ISSUE_DB_UNREACHABLE) is None
-    setup.supervisor.connecting_for = 300
+    setup.supervisor.unreachable_for = 300
     assert setup.check(ISSUE_DB_UNREACHABLE) is not None
 
     # The server answers, but rejects the credentials: the reauth flow covers that.
     setup.supervisor.state = SupervisorState.AUTH_FAILED
-    setup.supervisor.connecting_for = None
+    setup.supervisor.unreachable_for = None
     assert setup.check(ISSUE_DB_UNREACHABLE) is None
 
 
@@ -136,7 +136,7 @@ async def test_durations_follow_the_states(hass: HomeAssistant, mock_config_data
 
     entry = MockConfigEntry(domain=DOMAIN, data=mock_config_data)
     supervisor = ConnectionSupervisor(hass, entry, exporter)
-    supervisor._connecting_since -= 100
-    assert (supervisor.connecting_for or 0) >= 100
+    supervisor._unreachable_since -= 100
+    assert (supervisor.unreachable_for or 0) >= 100
     supervisor._set_state(SupervisorState.MIGRATING)
-    assert supervisor.connecting_for is None
+    assert supervisor.unreachable_for is None

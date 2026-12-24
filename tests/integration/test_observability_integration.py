@@ -94,7 +94,7 @@ async def conn(db_pool: asyncpg.Pool):
 
 async def test_diagnostics_queries(conn: asyncpg.Connection, db_pool: asyncpg.Pool) -> None:
     await conn.execute("SELECT compress_chunk(c) FROM show_chunks('ha_states') c")
-    info = await _async_database_info(db_pool)
+    info = await _async_database_info(db_pool, "postgres")
     assert set(info) == set(DATABASE_QUERIES)  # no errors
     assert info["schema_version"] >= 10
     assert info["database_size_bytes"] > 0
@@ -130,6 +130,12 @@ async def test_panels_follow_renames(conn: asyncpg.Connection) -> None:
 
     variable = next(v for v in DASHBOARD["templating"]["list"] if v["name"] == "entity_id")
     assert variable["definition"] == variable["query"]
+    entities = [row["entity_id"] for row in await conn.fetch(variable["query"])]
+    assert entities == ["sensor.new"]
+    # The new id is offered even if it never exported a state (e.g. excluded).
+    await conn.execute(
+        "UPDATE ha_entity_metadata SET last_seen = NULL WHERE entity_id = 'sensor.new'"
+    )
     entities = [row["entity_id"] for row in await conn.fetch(variable["query"])]
     assert entities == ["sensor.new"]
 

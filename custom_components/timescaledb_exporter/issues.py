@@ -85,10 +85,10 @@ class IssueMonitor:
         self._check_spool()
 
     def _check_connection(self) -> None:
-        # The writer is only DISCONNECTED after it had a pool. With the database
-        # down since startup, the supervisor is still CONNECTING instead.
+        # The writer is only DISCONNECTED while it has a pool. With the database down
+        # since startup, or during a migration, only the supervisor notices.
         unreachable_for = max(
-            self._exporter.disconnected_for or 0, self._supervisor.connecting_for or 0
+            self._exporter.disconnected_for or 0, self._supervisor.unreachable_for or 0
         )
         if (
             self._exporter.state == WriterState.CONNECTED

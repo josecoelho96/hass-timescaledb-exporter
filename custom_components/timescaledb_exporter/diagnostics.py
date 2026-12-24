@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 import logging
+import re
 from typing import Any
 
 import asyncpg
-from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
@@ -29,6 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 REDACT_KEYS = {CONF_PASSWORD, CONF_USERNAME}
 QUERY_TIMEOUT = 10  # seconds, per query
+TOTAL_TIMEOUT = 30  # seconds, for all queries together
 
 
 def _value(sql: str) -> Callable[[asyncpg.Connection], Awaitable[Any]]:
@@ -63,12 +66,23 @@ DATABASE_QUERIES: dict[str, Callable[[asyncpg.Connection], Awaitable[Any]]] = {
 }
 
 
-async def _async_database_info(pool: asyncpg.Pool) -> dict[str, Any]:
+def _error_text(err: Exception, username: str) -> str:
+    """Describe an error without the username, which login errors quote."""
+    text = f"{type(err).__name__}: {err}"
+    if not username:
+        return text
+    return re.sub(rf"(?<!\w){re.escape(username)}(?!\w)", lambda _: REDACTED, text)
+
+
+async def _async_database_info(pool: asyncpg.Pool, username: str) -> dict[str, Any]:
     """Run each query on its own, so one that fails doesn't hide the others."""
     info: dict[str, Any] = {}
     errors: dict[str, str] = {}
     try:
-        async with pool.acquire(timeout=QUERY_TIMEOUT) as conn:
+        async with (
+            asyncio.timeout(TOTAL_TIMEOUT),
+            pool.acquire(timeout=QUERY_TIMEOUT) as conn,
+        ):
             for key, query in DATABASE_QUERIES.items():
                 try:
                     info[key] = await query(conn)
@@ -76,9 +90,9 @@ async def _async_database_info(pool: asyncpg.Pool) -> dict[str, Any]:
                     if is_connection_error(err):
                         raise
                     _LOGGER.debug("Diagnostics query %s failed", key, exc_info=True)
-                    errors[key] = repr(err)
+                    errors[key] = _error_text(err, username)
     except Exception as err:
-        info["error"] = repr(err)
+        info["error"] = _error_text(err, username)
     if errors:
         info["errors"] = errors
     return info
@@ -97,7 +111,7 @@ async def async_get_config_entry_diagnostics(
     if pool is None:
         database = {"error": f"not connected (supervisor state: {runtime.supervisor.state})"}
     else:
-        database = await _async_database_info(pool)
+        database = await _async_database_info(pool, entry.data.get(CONF_USERNAME, ""))
 
     return {
         "config_entry": async_redact_data(dict(entry.data), REDACT_KEYS),
