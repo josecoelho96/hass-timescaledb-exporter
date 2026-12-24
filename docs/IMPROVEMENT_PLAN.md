@@ -961,7 +961,8 @@ Each item is independent. Do one per PR, and take migration numbers from V011 on
 - **A broken extension** (for example after moving to an image without it) must not hold up the backfill or the other aggregates: the error is logged and housekeeping tries again daily.
 - **Policies:** same refresh and compression as `ha_states_hourly`. Retention follows the hourly option.
 - **Known limitation:** while the exporter isn't running, the last value is carried over the gap. `ha_lifecycle` has those periods.
-- **Cost**, on 2M synthetic rows (400 entities, 14 days): 8.6 s to refresh, against 85 s for `ha_states_5min`, `ha_states_hourly` and `ha_state_changes_hourly` together; 8.5 MB compressed, against 12.7 MB. A year of hourly values for one entity reads in 0.16 s. **Not measured on the production copy yet.**
+- **Changing the definition:** existing installs keep the aggregate they have, since only its existence is checked. Ship a migration that only drops it (`DROP MATERIALIZED VIEW IF EXISTS ha_states_hourly_tw`): the exporter then recreates it and refills it from the raw data. History older than the raw data is lost.
+- **Cost, on the production copy** (2026-12-24; the latest 14 days, 4,430,667 rows, 1,676 entities): 6.2 s to refresh, against 73 s for the other five aggregates together; 24 MB, or 4.9 MB compressed, against 63 MB compressed for the other five. Scaled by row count to all 88M rows: about 2 minutes, 490 MB before compression and 100 MB after. Reading 14 days of hourly values for the busiest entity (142,174 rows) took 0.69 s cold and 0.02 s warm. For 40 real entities the average over the 14 days matched a direct calculation from the raw rows. The production database already has the toolkit (1.30.0).
 
 ---
 

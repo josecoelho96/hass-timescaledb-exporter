@@ -1,7 +1,10 @@
 """SQL statements used by the exporter at runtime.
 
 All runtime SQL lives here, not inline in Python logic. Schema changes belong in
-``db/migrations/versions/``.
+``db/migrations/versions/``. The exception is the optional time-weighted aggregate
+(``TW_CREATE_SQL``), which a migration would create only if its extension is there on
+the day it runs. To change its definition, add a migration that drops it: the exporter
+recreates it on the same connection.
 """
 
 from __future__ import annotations
