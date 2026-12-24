@@ -57,6 +57,15 @@ async def apply_retention_policies(
                 await _remove_retention(conn, TW_CAGG)
 
 
+async def apply_events_retention(pool: asyncpg.Pool, days: int) -> None:
+    """Set the retention of the exported bus events (0: keep forever)."""
+    async with pool.acquire() as conn:
+        if days > 0:
+            await _upsert_retention(conn, "ha_events", days)
+        else:
+            await _remove_retention(conn, "ha_events")
+
+
 async def apply_compression_policy(
     pool: asyncpg.Pool,
     *,

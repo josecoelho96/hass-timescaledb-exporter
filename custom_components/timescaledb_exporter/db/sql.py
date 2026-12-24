@@ -400,6 +400,16 @@ FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[]) AS u(t, e, v,
 ON CONFLICT (time, event) DO NOTHING
 """
 
+# Bus events (WP9, V011). The id was set when the event was captured.
+INSERT_EVENTS_SQL = """
+INSERT INTO ha_events (time, event_type, event_id, data, context_id, context_user_id,
+                       context_parent_id, origin)
+SELECT t, e, i::uuid, d::jsonb, c, u, p, o
+FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+            $7::text[], $8::text[]) AS x(t, e, i, d, c, u, p, o)
+ON CONFLICT (event_type, time, event_id) DO NOTHING
+"""
+
 # Runs of this config entry ($2), other than this one ($1), that recorded no stop
 # marker and haven't been reported yet, oldest first, with their last marker. Runs
 # are matched by id, not by time: the clock can be behind at boot. A run without a

@@ -61,9 +61,17 @@
           "retention_hourly_days": "Keep hourly aggregates for (days, 0 = forever)",
           "retention_daily_days": "Keep daily aggregates for (days, 0 = forever)",
           "spool_max_mb": "Disk spool size limit (MiB, 0 = disabled)",
-          "ignore_startup_unavailable": "Ignore entities that first appear as unavailable or unknown while Home Assistant starts"
+          "ignore_startup_unavailable": "Ignore entities that first appear as unavailable or unknown while Home Assistant starts",
+          "exported_event_types": "Event types to export (one per line, e.g. automation_triggered)",
+          "retention_events_days": "Keep exported events for (days, 0 = forever)"
+        },
+        "data_description": {
+          "exported_event_types": "Typical ones: automation_triggered, script_started, call_service. Values under keys that look like secrets (such as password, token or code) are not stored, but other data is, including the text of notifications."
         }
       }
+    },
+    "error": {
+      "unsupported_event_types": "These event types can't be exported: {event_types}. State changes are always exported, and * isn't supported."
     }
   },
   "entity": {

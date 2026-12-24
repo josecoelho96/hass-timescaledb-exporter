@@ -49,6 +49,7 @@ from .serialize import json_dumps, sanitize_text, serialize_attributes
 from .sql import (
     DELETE_DUPLICATE_DIFF_RENAMES_SQL,
     INSERT_DEAD_LETTER_SQL,
+    INSERT_EVENTS_SQL,
     INSERT_LIFECYCLE_SQL,
     INSERT_RENAMES_SQL,
     UPSERT_METADATA_SQL,
@@ -156,7 +157,21 @@ class EntityRename:
     source: str  # 'event' | 'registry_diff'
 
 
-type QueueItem = StateChange | LifecycleEvent | EntityRename
+@dataclass(frozen=True, slots=True)
+class BusEvent:
+    """A Home Assistant bus event (a row of ha_events)."""
+
+    time: datetime
+    event_type: str
+    event_id: str  # a UUID set at capture, so writing the event twice is safe
+    data: str | None  # JSON text, already redacted
+    context_id: str | None
+    context_user_id: str | None
+    context_parent_id: str | None
+    origin: str | None  # 'LOCAL' | 'REMOTE'
+
+
+type QueueItem = StateChange | LifecycleEvent | EntityRename | BusEvent
 
 
 def _item_entity_id(item: QueueItem) -> str | None:
@@ -174,6 +189,8 @@ def _describe(item: QueueItem) -> str:
         return f"state change for {item.entity_id}"
     if isinstance(item, EntityRename):
         return f"rename of {item.old} to {item.new}"
+    if isinstance(item, BusEvent):
+        return f"{item.event_type} event"
     return f"lifecycle event {item.event}"
 
 
@@ -182,6 +199,7 @@ class ExporterStats:
     """Runtime statistics for the exporter."""
 
     total_writes: int = 0  # rows inserted into ha_states
+    total_events: int = 0  # bus events inserted into ha_events
     total_duplicates: int = 0  # rows skipped by ON CONFLICT DO NOTHING
     total_dead_lettered: int = 0  # rows moved to ha_dead_letter
     total_dropped: int = 0  # rows lost (queue full, or dead-letter insert failed)
@@ -652,6 +670,8 @@ class TimescaleExporter:
             await self._write_lifecycle(lifecycle)
         if renames := [r for r in rows if isinstance(r, EntityRename)]:
             await self._write_renames(renames)
+        if events := [r for r in rows if isinstance(r, BusEvent)]:
+            await self._write_events(events)
         if states := [r for r in rows if isinstance(r, StateChange)]:
             await self._write_states(states)
 
@@ -707,6 +727,27 @@ class TimescaleExporter:
                     [sanitize_text(r.platform) for r in events],
                     timeout=STATEMENT_TIMEOUT,
                 )
+
+    async def _write_events(self, rows: list[BusEvent]) -> None:
+        """Insert bus events into ha_events (WP9)."""
+        pool = self._pool
+        if pool is None:
+            raise _NoPoolError
+        async with pool.acquire() as conn:
+            status = await conn.execute(
+                INSERT_EVENTS_SQL,
+                [r.time for r in rows],
+                [sanitize_text(r.event_type) for r in rows],
+                [r.event_id for r in rows],
+                [r.data for r in rows],
+                [sanitize_text(r.context_id) for r in rows],
+                [sanitize_text(r.context_user_id) for r in rows],
+                [sanitize_text(r.context_parent_id) for r in rows],
+                [sanitize_text(r.origin) for r in rows],
+                timeout=STATEMENT_TIMEOUT,
+            )
+        inserted = _parse_insert_count(status)
+        self.stats.total_events += len(rows) if inserted is None else inserted
 
     async def _write_states(self, rows: list[StateChange]) -> None:
         """Run WRITE_STATES_SQL for ``rows`` (one round-trip)."""

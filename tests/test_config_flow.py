@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+import voluptuous as vol
 
 from custom_components.timescaledb_exporter.config_flow import TimescaleDBNotInstalled
 from custom_components.timescaledb_exporter.const import DOMAIN
@@ -366,7 +367,11 @@ async def test_options_flow_ignore_startup_unavailable(
 ) -> None:
     """The startup noise option is off by default and is saved."""
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    defaults = {str(key): key.default() for key in result["data_schema"].schema}
+    defaults = {
+        str(key): key.default()
+        for key in result["data_schema"].schema
+        if not isinstance(key.default, vol.Undefined)
+    }
     assert defaults["ignore_startup_unavailable"] is False
 
     result = await hass.config_entries.options.async_configure(
