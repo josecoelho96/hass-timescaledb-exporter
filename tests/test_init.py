@@ -68,6 +68,7 @@ def db(mock_pool: MagicMock) -> Iterator[DbMocks]:
         patch(f"{CONNECTION}.MigrationManager") as manager_cls,
         patch(f"{CONNECTION}.apply_retention_policies", AsyncMock()) as retention,
         patch(f"{CONNECTION}.apply_compression_policy", AsyncMock()) as compression,
+        patch(f"{CONNECTION}.ensure_time_weighted", AsyncMock()),
         patch(f"{CONNECTION}.backoff_delay", return_value=0),
         patch(f"{WRITER}.backoff_delay", return_value=0),
     ):

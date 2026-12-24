@@ -21,6 +21,7 @@ import asyncpg
 from ..const import CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS, BackfillPhase
 from .backfill import read_progress, rows_from_status
 from .sql import GC_ATTRIBUTES_BATCH_SQL, PRUNE_DEAD_LETTER_SQL
+from .time_weighted import fill_time_weighted
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -111,6 +112,7 @@ class Housekeeping:
             async with pool.acquire() as conn:
                 await self._gc_attributes(conn, retention)
                 await self._prune_dead_letter(conn)
+                await self._fill_time_weighted(conn)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -147,3 +149,18 @@ class Housekeeping:
             _LOGGER.info(
                 "Pruned %d dead letter row(s) older than %d days", deleted, DEAD_LETTER_DAYS
             )
+
+    async def _fill_time_weighted(self, conn: asyncpg.Connection) -> None:
+        try:
+            # The backfill refreshes this aggregate too, over what it copies.
+            progress = await read_progress(conn)
+            if progress is None or progress.phase != BackfillPhase.DONE:
+                return
+            filled = await fill_time_weighted(conn)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.warning("Couldn't fill the time-weighted aggregate", exc_info=True)
+            return
+        if filled:
+            _LOGGER.info("The time-weighted aggregate covers all raw data now")

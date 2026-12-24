@@ -12,7 +12,14 @@ import logging
 
 import asyncpg
 
-from .sql import CAGG_REFRESH_ORDER, REFRESH_CAGG_SQL
+from .sql import (
+    CAGG_REFRESH_ORDER,
+    REFRESH_CAGG_SQL,
+    TW_CAGG,
+    TW_EXISTS_SQL,
+    TW_FILL_TASK,
+    TW_START_FILL_SQL,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,6 +29,15 @@ MIN_REFRESH = timedelta(days=1)
 REFRESH_TIMEOUT = 1800  # seconds, per CALL
 # Buckets this close to now are still filling up; the policies refresh them.
 REFRESH_END_LAG = timedelta(hours=1)
+
+# Errors that a retry of the whole refresh can get past, unlike a broken extension.
+_RETRYABLE_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.OperatorInterventionError,  # shutting down, or a statement timeout
+    asyncpg.TransactionRollbackError,  # deadlock
+    asyncpg.InsufficientResourcesError,
+    asyncpg.ObjectNotInPrerequisiteStateError,  # lock not available
+)
 
 
 def _floor_day(value: datetime) -> datetime:
@@ -83,6 +99,29 @@ async def refresh_aggregates(conn: asyncpg.Connection, start: datetime, end: dat
         return  # nothing, or only today: the refresh policies cover that
     pieces = refresh_pieces(*window)
     _LOGGER.debug("Refreshing continuous aggregates from %s to %s", *window)
+    # Before the others: the state change aggregates, refreshed last, tell whether
+    # the whole refresh was done (SNAPSHOT_NOT_AGGREGATED_SQL).
+    if await conn.fetchval(TW_EXISTS_SQL) is True:
+        await _refresh_time_weighted(conn, pieces)
     for cagg in CAGG_REFRESH_ORDER:
         for lo, hi in pieces:
             await conn.execute(REFRESH_CAGG_SQL, cagg, lo, hi, timeout=REFRESH_TIMEOUT)
+
+
+async def _refresh_time_weighted(
+    conn: asyncpg.Connection, pieces: list[tuple[datetime, datetime]]
+) -> None:
+    """Refresh the optional time-weighted aggregate (WP9).
+
+    It depends on an extension that can break on its own, for example if the
+    database moves to an image without it. That must not hold up the backfill or
+    the other aggregates, so housekeeping refreshes it again later.
+    """
+    try:
+        for lo, hi in pieces:
+            await conn.execute(REFRESH_CAGG_SQL, TW_CAGG, lo, hi, timeout=REFRESH_TIMEOUT)
+    except _RETRYABLE_ERRORS:
+        raise
+    except asyncpg.PostgresError as err:
+        _LOGGER.warning("Couldn't refresh %s (%r); trying again later", TW_CAGG, err)
+        await conn.execute(TW_START_FILL_SQL, TW_FILL_TASK)

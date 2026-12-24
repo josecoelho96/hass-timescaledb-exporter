@@ -1,7 +1,10 @@
 """SQL statements used by the exporter at runtime.
 
 All runtime SQL lives here, not inline in Python logic. Schema changes belong in
-``db/migrations/versions/``.
+``db/migrations/versions/``. The exception is the optional time-weighted aggregate
+(``TW_CREATE_SQL``), which a migration would create only if its extension is there on
+the day it runs. To change its definition, add a migration that drops it: the exporter
+recreates it on the same connection.
 """
 
 from __future__ import annotations
@@ -81,6 +84,209 @@ CAGG_REFRESH_ORDER = (
     "ha_state_changes_hourly",
     "ha_state_changes_daily",
 )
+
+# ── Time-weighted averages (WP9, db/time_weighted.py) ───────────────────────
+
+TW_CAGG = "ha_states_hourly_tw"
+TW_FILL_TASK = "time_weighted_hourly"  # its row in ha_backfill_progress
+
+TOOLKIT_STATUS_SQL = """
+SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb_toolkit') AS installed,
+       EXISTS (SELECT 1 FROM pg_available_extensions
+               WHERE name = 'timescaledb_toolkit') AS available
+"""
+CREATE_TOOLKIT_SQL = "CREATE EXTENSION IF NOT EXISTS timescaledb_toolkit"
+TW_EXISTS_SQL = "SELECT to_regclass('ha_states_hourly_tw') IS NOT NULL"
+
+# The value of a state as a number, or NULL if it has none. Two-state entities are
+# 1 or 0. Only domains whose states are known are converted: a climate entity's
+# "off" as 0 would mean nothing when "heat" has no value. Where a domain has more
+# states than two, every known one counts (a person at "work" isn't home).
+_TW_VALUE = """
+CASE
+    WHEN state_numeric IN ('NaN', 'Infinity', '-Infinity') THEN NULL
+    WHEN state_numeric IS NOT NULL THEN state_numeric
+    WHEN state IS NULL OR state IN ('unavailable', 'unknown', 'none', '') THEN NULL
+    WHEN split_part(entity_id, '.', 1) IN ('person', 'device_tracker')
+        THEN CASE WHEN state = 'home' THEN 1 ELSE 0 END
+    WHEN split_part(entity_id, '.', 1) = 'lock'
+        THEN CASE WHEN state = 'locked' THEN 1 ELSE 0 END
+    WHEN split_part(entity_id, '.', 1) IN ('cover', 'valve')
+        THEN CASE WHEN state = 'closed' THEN 0 ELSE 1 END
+    WHEN split_part(entity_id, '.', 1) IN (
+            'automation', 'binary_sensor', 'calendar', 'fan', 'group', 'humidifier',
+            'input_boolean', 'light', 'remote', 'schedule', 'script', 'siren', 'switch',
+            'update')
+        THEN CASE WHEN state IN ('on', 'home', 'open', 'locked') THEN 1
+                  WHEN state IN ('off', 'not_home', 'closed', 'unlocked') THEN 0 END
+END
+"""
+
+# known_tw weighs 1 while the entity has a value and 0 while it doesn't, so that
+# integral(value_tw) / integral(known_tw) averages over the known time only.
+# Rows without a value are needed for that: they end the previous value.
+# materialized_only = false: the hours not refreshed yet are computed when queried.
+# Without them, the last refreshed value would be carried over real changes.
+TW_CREATE_SQL = (
+    f"""
+CREATE MATERIALIZED VIEW ha_states_hourly_tw
+WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
+SELECT time_bucket('1 hour', time) AS bucket,
+       entity_id,
+       time_weight('LOCF', time, COALESCE(({_TW_VALUE})::float8, 0)) AS value_tw,
+       time_weight('LOCF', time,
+                   CASE WHEN ({_TW_VALUE}) IS NULL THEN 0 ELSE 1 END::float8) AS known_tw
+FROM ha_states
+GROUP BY 1, 2
+WITH NO DATA
+""",
+    # Same policies as ha_states_hourly. Retention follows the option (policies.py).
+    """
+SELECT add_continuous_aggregate_policy('ha_states_hourly_tw',
+    start_offset      => INTERVAL '3 days',
+    end_offset        => INTERVAL '1 hour',
+    schedule_interval => INTERVAL '1 hour')
+""",
+    "ALTER MATERIALIZED VIEW ha_states_hourly_tw SET (timescaledb.compress)",
+    "SELECT add_compression_policy('ha_states_hourly_tw', INTERVAL '30 days')",
+)
+
+# Time-weighted average per bucket of the CURRENT entity p_entity_id, across renames.
+#
+# total(t) is the integral of the value from the first event to t. Each hourly
+# summary holds the integral between its first and last event; between summaries the
+# last value holds. A bucket's average is the difference of total() at its ends.
+# Buckets start on a whole hour, so no boundary falls inside a summary.
+TW_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION ha_time_weighted(
+    p_entity_id TEXT,
+    p_from      TIMESTAMPTZ,
+    p_to        TIMESTAMPTZ DEFAULT NOW(),
+    p_bucket    INTERVAL    DEFAULT INTERVAL '1 hour'
+)
+RETURNS TABLE (bucket TIMESTAMPTZ, avg_value DOUBLE PRECISION, known_fraction DOUBLE PRECISION)
+LANGUAGE plpgsql STABLE AS $$
+#variable_conflict use_column
+DECLARE
+    v_from    TIMESTAMPTZ := time_bucket(INTERVAL '1 hour', p_from);
+    v_until   TIMESTAMPTZ;
+    v_removed TIMESTAMPTZ;
+BEGIN
+    IF p_bucket < INTERVAL '1 hour' OR EXTRACT(EPOCH FROM p_bucket) % 3600 <> 0 THEN
+        RAISE EXCEPTION 'p_bucket must be a whole number of hours, not %', p_bucket
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    v_until := LEAST(
+        time_bucket(INTERVAL '1 hour', p_to + INTERVAL '1 hour' - INTERVAL '1 microsecond'),
+        NOW());
+    -- The last value of a removed entity ends there, unless it has states since.
+    SELECT m.removed_at INTO v_removed FROM ha_entity_metadata m WHERE m.entity_id = p_entity_id;
+    IF v_removed < v_until AND NOT EXISTS (
+        SELECT 1 FROM ha_states_hourly_tw t
+        WHERE t.entity_id = p_entity_id AND t.bucket > v_removed
+    ) THEN
+        v_until := v_removed;
+    END IF;
+    IF v_until <= v_from THEN
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    WITH hist AS MATERIALIZED (
+        SELECT h.entity_id, h.valid_from - INTERVAL '1 hour' AS after_bucket, h.valid_to
+        FROM ha_entity_id_history(p_entity_id) h
+    ),
+    summaries AS (
+        SELECT t.value_tw, t.known_tw
+        FROM hist h
+        JOIN ha_states_hourly_tw t
+          ON t.entity_id = h.entity_id AND t.bucket > h.after_bucket AND t.bucket < h.valid_to
+        WHERE t.bucket >= v_from AND t.bucket < v_until
+        UNION ALL
+        -- The value at v_from: the last one set before it.
+        (SELECT p.value_tw, p.known_tw
+         FROM hist h
+         CROSS JOIN LATERAL (
+             SELECT t.value_tw, t.known_tw
+             FROM ha_states_hourly_tw t
+             WHERE t.entity_id = h.entity_id AND t.bucket < v_from
+               AND t.bucket > h.after_bucket AND t.bucket < h.valid_to
+             ORDER BY t.bucket DESC LIMIT 1
+         ) p
+         ORDER BY last_time(p.value_tw) DESC LIMIT 1)
+    ),
+    parts AS (
+        SELECT first_time(value_tw) AS t0, last_time(value_tw) AS t1,
+               last_val(value_tw) AS value, last_val(known_tw) AS known,
+               COALESCE(integral(value_tw, 'second'), 0) AS value_int,
+               COALESCE(integral(known_tw, 'second'), 0) AS known_int
+        FROM summaries
+    ),
+    gaps AS (
+        SELECT p.*,
+               LAG(value) OVER w AS prev_value, LAG(known) OVER w AS prev_known,
+               GREATEST(EXTRACT(EPOCH FROM t0 - LAG(t1) OVER w), 0)::float8 AS gap
+        FROM parts p WINDOW w AS (ORDER BY t1)
+    ),
+    totals AS (
+        SELECT t1, value, known,
+               SUM(value_int + COALESCE(prev_value * gap, 0)) OVER (ORDER BY t1) AS value_total,
+               SUM(known_int + COALESCE(prev_known * gap, 0)) OVER (ORDER BY t1) AS known_total
+        FROM gaps
+    ),
+    bounds AS (
+        SELECT b AS ts FROM generate_series(v_from, v_until, p_bucket) b WHERE b < v_until
+        UNION ALL SELECT v_until
+    ),
+    -- Give every bound the summary before it: they share the same grp.
+    marked AS (
+        SELECT u.*, COUNT(t1) OVER (ORDER BY ts, is_bound) AS grp
+        FROM (
+            SELECT t1 AS ts, FALSE AS is_bound, t1, value, known, value_total, known_total
+            FROM totals
+            UNION ALL
+            SELECT ts, TRUE, NULL, NULL, NULL, NULL, NULL FROM bounds
+        ) u
+    ),
+    carried AS (
+        SELECT ts, is_bound,
+               EXTRACT(EPOCH FROM ts - MAX(t1) OVER g)::float8 AS since,
+               MAX(value) OVER g AS value, MAX(known) OVER g AS known,
+               MAX(value_total) OVER g AS value_total, MAX(known_total) OVER g AS known_total
+        FROM marked WINDOW g AS (PARTITION BY grp)
+    ),
+    at_bounds AS (
+        SELECT ts, LEAD(ts) OVER w AS next_ts,
+               LEAD(total_v) OVER w - total_v AS value_sum,
+               LEAD(total_k) OVER w - total_k AS known_sum
+        FROM (
+            SELECT ts, COALESCE(value_total + value * since, 0) AS total_v,
+                   COALESCE(known_total + known * since, 0) AS total_k
+            FROM carried WHERE is_bound
+        ) c WINDOW w AS (ORDER BY ts)
+    )
+    SELECT ts,
+           -- Under a millisecond is rounding, not data.
+           CASE WHEN known_sum >= 0.001 THEN value_sum / known_sum END,
+           LEAST(GREATEST(known_sum / EXTRACT(EPOCH FROM next_ts - ts)::float8, 0), 1)
+    FROM at_bounds
+    WHERE next_ts IS NOT NULL
+    ORDER BY ts;
+END;
+$$
+"""
+
+# (Re)start adding the raw data already there to the aggregate (housekeeping.py).
+TW_START_FILL_SQL = """
+INSERT INTO ha_backfill_progress (task, phase) VALUES ($1, 'refresh')
+ON CONFLICT (task) DO UPDATE
+SET phase = 'refresh', refresh_done_until = NULL, started_at = NOW(), completed_at = NULL
+"""
+
+RAW_START_SQL = """
+SELECT min(range_start) FROM timescaledb_information.chunks
+WHERE hypertable_schema = current_schema() AND hypertable_name = 'ha_states'
+"""
 
 # ── Legacy backfill (WP5, db/backfill.py) ───────────────────────────────────
 

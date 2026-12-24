@@ -7,6 +7,8 @@ import logging
 
 import asyncpg
 
+from .sql import TW_CAGG, TW_EXISTS_SQL
+
 _LOGGER = logging.getLogger(__name__)
 
 # Tables/views that support retention policies.
@@ -47,6 +49,12 @@ async def apply_retention_policies(
                     await _upsert_retention(conn, table, days)
                 else:
                     await _remove_retention(conn, table)
+        # Optional (WP9): only there if the timescaledb_toolkit extension is.
+        if await conn.fetchval(TW_EXISTS_SQL) is True:
+            if retention_hourly_days > 0:
+                await _upsert_retention(conn, TW_CAGG, retention_hourly_days)
+            else:
+                await _remove_retention(conn, TW_CAGG)
 
 
 async def apply_compression_policy(

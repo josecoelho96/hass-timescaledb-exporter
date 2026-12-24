@@ -15,6 +15,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
   - **Hypertables** with configurable chunk intervals
   - **Compression** (90%+ storage reduction) with `segmentby=entity_id, orderby=time DESC`
   - **Continuous aggregates** — hierarchical 5-min → hourly → daily pre-computed statistics (avg, min, max, count, first, last) plus hourly/daily state change counts
+  - **Time-weighted averages** — duty cycles and fair averages for sensors that report irregularly (needs the `timescaledb_toolkit` extension)
   - **Retention policies** — automatically drop old raw data while preserving aggregated summaries
 - **Dual-column state storage** — `state` (TEXT) + `state_numeric` (FLOAT) for efficient aggregation without query-time casting
 - **Entity metadata tracking** — domain, friendly name, unit, device class
@@ -28,6 +29,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 
 - Home Assistant 2025.2.0 or later
 - TimescaleDB 2.13+ (PostgreSQL 16 or 17 recommended)
+- Optional, for time-weighted averages: the `timescaledb_toolkit` extension (tested with 1.30), included in the `timescale/timescaledb-ha` images
 
 ## Installation
 
@@ -104,6 +106,7 @@ Exclusions apply to state changes only: renames, and registry data such as an en
 - **`ha_states_daily`** — Daily rollup (hierarchical, built on hourly)
 - **`ha_state_changes_hourly`** — State change counts per entity per state per hour
 - **`ha_state_changes_daily`** — Daily state change rollup (hierarchical, built on hourly)
+- **`ha_states_hourly_tw`** — Hourly time-weighted summaries, only with the `timescaledb_toolkit` extension. Query it with `ha_time_weighted()` (see [Time-weighted averages](#time-weighted-averages))
 
 ### Example Queries
 
@@ -121,7 +124,7 @@ WHERE entity_id = 'sensor.outdoor_temperature'
   AND bucket > NOW() - INTERVAL '30 days'
 ORDER BY bucket;
 
--- How long was a door open today?
+-- How often did a door open and close today? (For how long: see Time-weighted averages)
 SELECT state, COUNT(*) as transitions
 FROM ha_state_changes_hourly
 WHERE entity_id = 'binary_sensor.front_door'
@@ -171,6 +174,26 @@ Use the aggregate's bucket size as the interval: `'5 minutes'` for `ha_states_5m
 Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity, even if another entity uses the old id now.
 
 Renames made before upgrading to v0.2.0 aren't known, so those histories aren't linked. To link one, add a row to `ha_entity_renames` with the time of the rename, both ids and `source = 'manual'`.
+
+### Time-weighted averages
+
+`avg_value` in the aggregates above averages over events: a sensor that reports ten times in a minute and then once an hour is mostly judged by that minute. `ha_time_weighted()` weighs each value by how long it lasted, and also works for on/off entities, where the average is the share of time they were on.
+
+```sql
+-- How much of each day was the heating on, for the last week?
+SELECT bucket, round((avg_value * 100)::numeric, 1) AS percent_on
+FROM ha_time_weighted('switch.heating', date_trunc('day', NOW()) - INTERVAL '7 days', NOW(), '1 day');
+
+-- How long was a door open today?
+SELECT avg_value * known_fraction * (NOW() - bucket) AS open_for
+FROM ha_time_weighted('binary_sensor.front_door', date_trunc('day', NOW()), NOW(), '1 day');
+```
+
+- The arguments are the current entity id, the start, the end (default: now) and the bucket size (default: 1 hour; whole hours only). Buckets start at the start you pass, rounded down to the hour, so `date_trunc('day', NOW())` gives days in your session's time zone.
+- `avg_value` covers only the time the entity had a value. `known_fraction` says how much of the bucket that was: 0.9 means that it was unavailable, unknown or not recorded yet for 10% of it. Without any value, `avg_value` is NULL.
+- These count as 1: `on` (and `open`, `home` or `locked` for a group), a person or device tracker at `home`, a lock that is `locked`, and a cover or valve that isn't `closed`. Entities with other text states, such as `climate`, have no value.
+- While the exporter isn't running, the last value is assumed to hold. `ha_lifecycle` has those periods.
+- The exporter creates the extension if it's available and the database user may do so. If you install it later, reload the integration; your existing raw data is added in the background, starting about 10 minutes later.
 
 ## Grafana Dashboard
 

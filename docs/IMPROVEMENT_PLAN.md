@@ -939,12 +939,30 @@ Add: supervisor state, writer state, all new stats, spool info (segments, bytes,
 
 Each item is independent. Do one per PR, and take migration numbers from V011 onwards in merge order.
 
-1. **Binary states as numbers (opt-in):** option `numeric_binary_states` (default false). When on, `on/off`, `open/closed`, `home/not_home`, `locked/unlocked` and `true/false` map to `1.0`/`0.0` in `state_numeric`. This gives duty-cycle statistics from the existing aggregates. Document that it applies only to new data.
-2. **Time-weighted averages:** if the `timescaledb_toolkit` extension is available (it is in the `timescaledb-ha` image), add a cagg `ha_states_hourly_tw` using `time_weight('LOCF', time, state_numeric)`, and expose `average(tws)`. Skip it gracefully if the extension is missing.
+1. **Binary states as numbers (opt-in): dropped**, replaced by item 2. The idea was to map `on/off` and the like to `1.0`/`0.0` in `state_numeric`. The existing aggregates average over events, not time, so that doesn't give duty cycles: a switch that is on for 10 minutes of an hour, with one `on` event in it, averages to 1.
+2. **Time-weighted averages: designed and built, see 9.2.** The original idea, `average(tws)` per hour, ignores the time before the first and after the last event of each hour, and is NULL for an hour with one event.
 3. **Bus event export:** option `exported_event_types` (list; default empty). Add a hypertable `ha_events(time, event_type, data JSONB, context_id, origin)`. Typical values: `automation_triggered`, `script_started`, `call_service`, `logbook_entry`.
 4. **Include filters and label filters:** `included_entity_globs`, `included_domains`, `excluded_labels`. Include filters are evaluated first, then exclusions. Label filters need the registry lookup, so cache it and refresh on registry events.
 5. **Recorder import:** service `timescaledb_exporter.import_recorder_history(start, end)`. It reads `states` and `state_attributes` from HA's recorder DB through `homeassistant.components.recorder.get_instance(hass)` (in the recorder executor) and writes with `origin = 'recorder_import'`. It's idempotent thanks to the unique constraint.
 6. **Attribute cache:** keep an LRU (10k) of attribute JSON strings known to be in the DB, and send `NULL` JSON plus a precomputed id for those. This only matters if profiling shows the attribute insert is a bottleneck. **Don't do it without measurements.**
+
+### 9.2 Time-weighted averages (design)
+
+**Goal:** the average of a value weighted by how long it lasted. This gives duty cycles ("the heating was on 23% of yesterday") and fair averages for sensors that report irregularly.
+
+**Files:** `db/time_weighted.py` (new), `db/sql.py`, `db/aggregates.py`, `db/policies.py`, `db/connection.py`, `db/housekeeping.py`, tests.
+
+- **Aggregate** `ha_states_hourly_tw(bucket, entity_id, value_tw, known_tw)`, built directly on `ha_states` with the toolkit's `time_weight('LOCF', …)`. `known_tw` weighs 1 while the entity has a value and 0 while it doesn't, so unavailable time is left out of the average (`integral(value_tw) / integral(known_tw)`) and can be reported.
+- **Values:** `state_numeric`, or 1/0 for two-state entities, by domain. Only domains whose states are known are converted: `off` as 0 for a climate entity would mean nothing when `heat` has no value. `person` and `device_tracker`: `home` is 1, any other place 0. `lock`: `locked` is 1. `cover` and `valve`: `closed` is 0. Any other state is "no value". `state_numeric` in `ha_states` doesn't change, so the other aggregates aren't affected. **Changing this mapping means rebuilding the aggregate.**
+- **Real-time** (`materialized_only = false`): hours that aren't refreshed yet are computed when queried. Otherwise the last refreshed value would be carried over real changes.
+- **Function** `ha_time_weighted(entity_id, from, to, bucket)` returns `bucket, avg_value, known_fraction`. It is a function, not a view, because filling hours without events needs the requested range. It takes the starting value from the last summary before the range, follows renames, stops at now or when the entity was removed, and only accepts whole-hour buckets. Buckets start at `from`, so the caller picks the time zone.
+- **Created at runtime, not in a migration**, on every connection, if the `timescaledb_toolkit` extension is installed or can be created. A migration runs once, so installing the extension later would never add the aggregate. Without the extension everything else works as before. No V011 is needed.
+- **History:** `refresh_aggregates` includes the aggregate, so the backfill and spool replays cover it. When it is created on a database that already has v2 data, housekeeping refreshes it over the raw data once the backfill is done, resumably (task `time_weighted_hourly` in `ha_backfill_progress`).
+- **A broken extension** (for example after moving to an image without it) must not hold up the backfill or the other aggregates: the error is logged and housekeeping tries again daily.
+- **Policies:** same refresh and compression as `ha_states_hourly`. Retention follows the hourly option.
+- **Known limitation:** while the exporter isn't running, the last value is carried over the gap. `ha_lifecycle` has those periods.
+- **Changing the definition:** existing installs keep the aggregate they have, since only its existence is checked. Ship a migration that only drops it (`DROP MATERIALIZED VIEW IF EXISTS ha_states_hourly_tw`): the exporter then recreates it and refills it from the raw data. History older than the raw data is lost.
+- **Cost, on the production copy** (2026-12-24; the latest 14 days, 4,430,667 rows, 1,676 entities): 6.2 s to refresh, against 73 s for the other five aggregates together; 24 MB, or 4.9 MB compressed, against 63 MB compressed for the other five. Scaled by row count to all 88M rows: about 2 minutes, 490 MB before compression and 100 MB after. Reading 14 days of hourly values for the busiest entity (142,174 rows) took 0.69 s cold and 0.02 s warm. For 40 real entities the average over the 14 days matched a direct calculation from the raw rows. The production database already has the toolkit (1.30.0).
 
 ---
 
