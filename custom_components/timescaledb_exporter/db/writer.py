@@ -906,6 +906,12 @@ class TimescaleExporter:
 
     # ── Disk spool ──────────────────────────────────────────────────────────
 
+    def set_batching(self, batch_size: int, flush_interval: float) -> None:
+        """Change the batch size and flush interval at runtime."""
+        self._batch_size = max(1, int(batch_size))
+        self._flush_interval = flush_interval
+        self._wake.set()  # or the flush loop would first wait out the old interval
+
     def set_spool_max_bytes(self, max_bytes: int) -> None:
         """Change the spool cap at runtime (0 stops spooling; replay continues)."""
         if self._spool is not None and not self._spool.load_failed:

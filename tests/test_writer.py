@@ -420,6 +420,27 @@ class TestWrite:
         finally:
             await exporter.stop()
 
+    async def test_set_batching_applies_while_running(self, db: FakeDB) -> None:
+        exporter = TimescaleExporter(pool=db.pool, batch_size=500, flush_interval=60)
+        await exporter.start()
+        try:
+            await asyncio.sleep(0.01)  # the loop is now waiting for 60 s
+            exporter.set_batching(500, 0.05)
+            await asyncio.sleep(0.01)  # let the wake-up itself pass
+            exporter.enqueue(make_sc())
+            await asyncio.sleep(0.2)
+            assert exporter.stats.total_writes == 1
+
+            exporter.set_batching(2, 60)
+            await asyncio.sleep(0.1)
+            db.writes.clear()
+            for i in range(1, 5):
+                exporter.enqueue(make_sc(seq=i))
+            await asyncio.sleep(0.1)
+            assert len(db.writes) == 2  # two full batches, without waiting
+        finally:
+            await exporter.stop()
+
     async def test_stop_writes_what_is_left(self, db: FakeDB) -> None:
         exporter = TimescaleExporter(pool=db.pool, flush_interval=60)
         await exporter.start()

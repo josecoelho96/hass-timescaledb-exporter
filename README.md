@@ -77,7 +77,7 @@ After setup, click **Configure** on the integration to adjust:
 | Option | Default | Description |
 |--------|---------|-------------|
 | Batch size | 500 | Rows per write statement (1–5000) |
-| Flush interval | 1s | How often to flush the write buffer |
+| Flush interval | 5s | How often to flush the write buffer. A full batch is written at once. If Home Assistant crashes, up to this much recent data is lost |
 | Only export these entity patterns | _(empty)_ | Glob patterns to export (one per line, e.g. `sensor.power_*`) |
 | Only export these domains | _(empty)_ | Domains to export (comma-separated, e.g. `sensor,climate`) |
 | Excluded entity patterns | _(empty)_ | Glob patterns to exclude (one per line, e.g. `sensor.weather_*`) |

@@ -432,6 +432,24 @@ async def test_options_update_applies_policies_only_when_ready(
     assert db.retention.await_args.kwargs["retention_raw_days"] == 30
 
 
+async def test_batching_options_apply_without_a_reload(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """Saving the batch size or flush interval changes the running writer."""
+    await _setup(hass, config_entry)
+    exporter = config_entry.runtime_data.exporter
+
+    with patch.object(exporter, "set_batching", wraps=exporter.set_batching) as set_batching:
+        hass.config_entries.async_update_entry(
+            config_entry,
+            options={**config_entry.options, "batch_size": 50, "flush_interval": 20},
+        )
+        await hass.async_block_till_done()
+
+    set_batching.assert_called_once_with(50, 20)
+    assert config_entry.runtime_data.exporter is exporter
+
+
 async def test_unload_entry(
     hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks, mock_pool: MagicMock
 ) -> None:
