@@ -36,7 +36,9 @@ Migration files are immutable once released, because the checksum is stored in `
 | V008 | `V008__schema_v2.sql` | WP1 |
 | V009 | `V009__lifecycle.sql` | WP6 |
 | V010 | `V010__entity_registry.sql` | WP7 |
-| V011+ | free | WP9 |
+| V011 | `V011__events.sql` | WP9 |
+| V012 | `V012__chunk_interval.sql` | 7-day chunks for `ha_states` |
+| V013+ | free | |
 
 **Never edit V001–V007.** They are already applied in production, on a database with about 85M rows.
 

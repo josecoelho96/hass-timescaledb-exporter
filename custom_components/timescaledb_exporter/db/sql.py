@@ -140,6 +140,8 @@ FROM ha_states
 GROUP BY 1, 2
 WITH NO DATA
 """,
+    # Same chunks as ha_states_hourly. The default is 10 raw chunks: 70 days.
+    "SELECT set_chunk_time_interval('ha_states_hourly_tw', INTERVAL '10 days')",
     # Same policies as ha_states_hourly. Retention follows the option (policies.py).
     """
 SELECT add_continuous_aggregate_policy('ha_states_hourly_tw',
@@ -733,8 +735,8 @@ DROP_LEGACY_TABLE_SQL = "DROP TABLE IF EXISTS ha_states_legacy CASCADE"
 
 # ── Housekeeping (WP5, db/housekeeping.py) ──────────────────────────────────
 
-# Orphan attributes: not used by any row inside the raw retention (+2 days of
-# slack for rows written around midnight and the retention job's schedule).
+# Orphan attributes: not used by any row inside the raw retention (plus
+# GC_SLACK_DAYS).
 GC_ATTRIBUTES_BATCH_SQL = """
 DELETE FROM ha_state_attributes
 WHERE ctid IN (
