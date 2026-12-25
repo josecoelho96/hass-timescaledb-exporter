@@ -244,27 +244,6 @@ class TestSerialize:
         assert json.loads(json_dumps({"n": 2**70})) == {"n": 2**70}
 
 
-# ── Filtering ────────────────────────────────────────────────────────────────
-
-
-class TestFiltering:
-    def test_exclude_domain(self) -> None:
-        exporter = TimescaleExporter(pool=None, excluded_domains=["automation"])
-        assert exporter.is_excluded("automation.foo") is True
-        assert exporter.is_excluded("sensor.foo") is False
-
-    def test_exclude_entity_glob(self) -> None:
-        exporter = TimescaleExporter(pool=None, excluded_entity_globs=["sensor.debug_*"])
-        assert exporter.is_excluded("sensor.debug_x") is True
-        assert exporter.is_excluded("sensor.temp") is False
-
-    def test_update_filters(self) -> None:
-        exporter = TimescaleExporter(pool=None)
-        exporter.update_filters(excluded_entity_globs=["light.*"], excluded_domains=["switch"])
-        assert exporter.is_excluded("light.a") is True
-        assert exporter.is_excluded("switch.b") is True
-
-
 # ── Queue ────────────────────────────────────────────────────────────────────
 
 

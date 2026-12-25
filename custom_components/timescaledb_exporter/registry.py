@@ -264,7 +264,7 @@ class RegistrySync:
         self._schedule(
             entry.entity_id
             for entry in er.async_get(self._hass).entities.values()
-            if _area_id(self._hass, entry, devices) == area_id
+            if entity_area_id(self._hass, entry, devices) == area_id
         )
 
     @callback
@@ -450,7 +450,7 @@ class RegistrySync:
 
         rows: list[tuple[str | None, ...]] = []
         for entry in sorted(entries, key=lambda e: e.entity_id):
-            area_id = _area_id(self._hass, entry, devices)
+            area_id = entity_area_id(self._hass, entry, devices)
             area = areas.async_get_area(area_id) if area_id else None
             rows.append(
                 (
@@ -520,7 +520,7 @@ def _previous_unique_id(entry: er.RegistryEntry) -> str | None:
     return None if previous is None else sanitize_text(str(previous))
 
 
-def _area_id(
+def entity_area_id(
     hass: HomeAssistant, entry: er.RegistryEntry, devices: dr.DeviceRegistry
 ) -> str | None:
     """Return the entity's own area, or else its device's."""

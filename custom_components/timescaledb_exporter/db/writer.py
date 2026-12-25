@@ -22,7 +22,6 @@ from collections.abc import Callable
 import contextlib
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
-from fnmatch import fnmatch
 from itertools import islice
 import json
 import logging
@@ -287,8 +286,6 @@ class TimescaleExporter:
         pool: asyncpg.Pool | None,
         batch_size: int = DEFAULT_BATCH_SIZE,
         flush_interval: float = DEFAULT_FLUSH_INTERVAL,
-        excluded_entity_globs: list[str] | None = None,
-        excluded_domains: list[str] | None = None,
         max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE,
         on_undefined_table: Callable[[], None] | None = None,
         spool: DiskSpool | None = None,
@@ -308,8 +305,6 @@ class TimescaleExporter:
         self._pool: asyncpg.Pool | None = None
         self._batch_size = max(1, int(batch_size))
         self._flush_interval = flush_interval
-        self._excluded_entity_globs = excluded_entity_globs or []
-        self._excluded_domains = set(excluded_domains or [])
         self._max_queue_size = max_queue_size
         self._on_undefined_table = on_undefined_table
         self._spool = spool
@@ -400,24 +395,6 @@ class TimescaleExporter:
         elif self.state == WriterState.STARTING:
             self._set_state(WriterState.CONNECTED)
             self._wake.set()
-
-    def is_excluded(self, entity_id: str) -> bool:
-        """Check if an entity should be excluded from export."""
-        domain = entity_id.split(".", 1)[0]
-        if domain in self._excluded_domains:
-            return True
-        return any(fnmatch(entity_id, glob) for glob in self._excluded_entity_globs)
-
-    def update_filters(
-        self,
-        excluded_entity_globs: list[str] | None = None,
-        excluded_domains: list[str] | None = None,
-    ) -> None:
-        """Update exclusion filters at runtime (e.g., from options flow)."""
-        if excluded_entity_globs is not None:
-            self._excluded_entity_globs = excluded_entity_globs
-        if excluded_domains is not None:
-            self._excluded_domains = set(excluded_domains)
 
     # ── Queue ───────────────────────────────────────────────────────────────
 

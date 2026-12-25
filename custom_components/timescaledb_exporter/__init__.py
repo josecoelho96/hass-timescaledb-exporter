@@ -19,8 +19,6 @@ import voluptuous as vol
 from .const import (
     ATTR_INCLUDE_AGGREGATES,
     CONF_BATCH_SIZE,
-    CONF_EXCLUDED_DOMAINS,
-    CONF_EXCLUDED_ENTITY_GLOBS,
     CONF_EXPORTED_EVENT_TYPES,
     CONF_FLUSH_INTERVAL,
     CONF_IGNORE_STARTUP_UNAVAILABLE,
@@ -41,6 +39,7 @@ from .db.backfill import LegacyBackfill, LegacyDropRefused, drop_legacy_data
 from .db.connection import ConnectionSupervisor
 from .db.housekeeping import Housekeeping
 from .events import BusEventExporter
+from .filters import EntityFilter
 from .issues import IssueMonitor
 from .lifecycle import LifecycleTracker
 from .listener import async_setup_listener
@@ -76,6 +75,7 @@ class TimescaleExporterRuntimeData:
         housekeeping: Housekeeping,
         lifecycle: LifecycleTracker,
         bus_events: BusEventExporter,
+        entity_filter: EntityFilter,
     ) -> None:
         """Initialize runtime data."""
         self.exporter = exporter
@@ -85,6 +85,7 @@ class TimescaleExporterRuntimeData:
         self.housekeeping = housekeeping
         self.lifecycle = lifecycle
         self.bus_events = bus_events
+        self.entity_filter = entity_filter
 
     @property
     def pool(self) -> asyncpg.Pool | None:
@@ -165,8 +166,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         pool=None,
         batch_size=options.get(CONF_BATCH_SIZE, DEFAULT_BATCH_SIZE),
         flush_interval=options.get(CONF_FLUSH_INTERVAL, DEFAULT_FLUSH_INTERVAL),
-        excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
-        excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
         on_undefined_table=_request_remigrate,
         spool=spool,
         retention_raw_days=options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS),
@@ -182,7 +181,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
     )
     supervisor.add_ready_callback(backfill.async_on_ready)
     supervisor.add_ready_callback(housekeeping.async_on_ready)
-    lifecycle = LifecycleTracker(hass, entry, exporter, spool)
+    entity_filter = EntityFilter(hass, options)  # WP9
+    lifecycle = LifecycleTracker(hass, entry, exporter, spool, entity_filter.is_excluded)
     supervisor.add_ready_callback(lifecycle.async_on_ready)
     # WP7: entity renames and registry metadata.
     registry = RegistrySync(hass, entry, exporter)
@@ -197,6 +197,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         housekeeping=housekeeping,
         lifecycle=lifecycle,
         bus_events=bus_events,
+        entity_filter=entity_filter,
     )
 
     # 2. Cleanup, in order: stop the supervisor, drain the writer (what it
@@ -262,7 +263,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfi
         )
 
     integration = await async_get_integration(hass, DOMAIN)
-    entry.async_on_unload(async_setup_listener(hass, exporter, _ignore_initial_unavailable))
+    entry.async_on_unload(entity_filter.async_setup_listeners())
+    entry.async_on_unload(
+        async_setup_listener(
+            hass,
+            exporter,
+            _ignore_initial_unavailable,
+            is_excluded=entity_filter.is_excluded,
+        )
+    )
     entry.async_on_unload(registry.async_setup_listeners())
     bus_events.async_set_types(options.get(CONF_EXPORTED_EVENT_TYPES, []))
     entry.async_on_unload(bus_events.async_stop)
@@ -319,10 +328,7 @@ async def _async_options_updated(
     runtime: TimescaleExporterRuntimeData = entry.runtime_data
     options = entry.options
 
-    runtime.exporter.update_filters(
-        excluded_entity_globs=options.get(CONF_EXCLUDED_ENTITY_GLOBS, []),
-        excluded_domains=options.get(CONF_EXCLUDED_DOMAINS, []),
-    )
+    runtime.entity_filter.async_update(options)
     runtime.exporter.set_spool_max_bytes(
         options.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB) * 1024 * 1024
     )

@@ -413,7 +413,11 @@ async def test_options_update_applies_policies_only_when_ready(
     )
     await hass.async_block_till_done()
     db.retention.assert_not_awaited()
-    assert runtime.exporter.is_excluded("automation.foo")
+    queued = runtime.exporter.queue_size
+    hass.states.async_set("automation.foo", "on")
+    assert runtime.exporter.queue_size == queued
+    hass.states.async_set("sensor.foo", "1")
+    assert runtime.exporter.queue_size == queued + 1
 
     db.create_pool.side_effect = None
     async with asyncio.timeout(5):
