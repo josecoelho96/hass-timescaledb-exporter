@@ -106,6 +106,8 @@ The filters apply to state changes only: exported events, renames, and registry 
 | `state_numeric` | DOUBLE PRECISION | Parsed numeric value (NULL for non-numeric) |
 | `attributes` | JSONB | Full attributes dict |
 | `context_id` | TEXT | HA context ID |
+| `context_user_id` | TEXT | Home Assistant user who made the change (NULL if nobody did, or it isn't known) |
+| `context_parent_id` | TEXT | Context that caused this one: for a change made by an automation, the `context_id` of what triggered it |
 
 ### Continuous Aggregates
 
@@ -182,6 +184,31 @@ Use the aggregate's bucket size as the interval: `'5 minutes'` for `ha_states_5m
 Renames are recorded in `ha_entity_renames`; `entity_id` values already in `ha_states` are never rewritten. A rename made while the exporter wasn't running is detected the next time it connects to the database (`source = 'registry_diff'`) and gets the time the exporter last stopped, so its time is approximate. `ha_current_entity_id('sensor.old_name')` returns the current id of a renamed entity, even if another entity uses the old id now.
 
 Renames made before upgrading to v0.2.0 aren't known, so those histories aren't linked. To link one, add a row to `ha_entity_renames` with the time of the rename, both ids and `source = 'manual'`.
+
+### What caused a change
+
+Each state change has the ids of the user and the context behind it, when Home Assistant knows them:
+
+```sql
+-- What did people change today?
+SELECT time, entity_id, state, context_user_id
+FROM ha_states
+WHERE context_user_id IS NOT NULL AND is_state_change AND time >= CURRENT_DATE
+ORDER BY time;
+
+-- Which change triggered the automation that switched this light today?
+SELECT s.time, s.state, p.entity_id AS caused_by, p.state AS caused_by_state
+FROM ha_states s
+JOIN ha_states p
+  ON p.context_id = s.context_parent_id
+ AND p.time BETWEEN s.time - INTERVAL '1 hour' AND s.time
+WHERE s.entity_id = 'light.living_room' AND s.is_state_change AND s.time >= CURRENT_DATE
+ORDER BY s.time;
+```
+
+Changes that a device reports by itself have neither id, and neither do rows from before v0.2.0. Home Assistant only links a device's response to an action for about 5 seconds.
+
+To see which automation or service call it was, export those [events](#events) too.
 
 ### Events
 

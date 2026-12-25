@@ -346,6 +346,8 @@ class TestWrite:
                 "on\x00",
                 attributes={"friendly_name": "A", "bad": math.nan},
                 context_id="c\x00tx",
+                context_user_id="us\x00er",
+                context_parent_id="par\x00ent",
                 is_state_change=True,
             )
         )
@@ -366,7 +368,7 @@ class TestWrite:
         await exporter.flush()
 
         assert len(db.writes) == 1
-        times, entity_ids, states, numerics, attrs, ctx_ids, changes, origins = db.writes[0]
+        times, entity_ids, states, numerics, attrs, ctx_ids, changes, origins, *ctx = db.writes[0]
         assert times == [BASE_TIME + timedelta(seconds=i) for i in range(3)]
         assert entity_ids == ["sensor.ab", "sensor.n", "sensor.none"]
         assert states == ["on", "5", None]
@@ -375,6 +377,7 @@ class TestWrite:
         assert attrs[1] == "{}"
         assert attrs[2] is None
         assert ctx_ids == ["ctx", None, None]
+        assert ctx == [["user", None, None], ["parent", None, None]]
         assert changes == [True, None, None]
         assert origins == ["live", "live", "snapshot"]
 

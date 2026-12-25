@@ -506,6 +506,8 @@ async def test_v008_fresh_install_schema(db_pool: asyncpg.Pool) -> None:
             "context_id": "text",
             "is_state_change": "boolean",
             "origin": "text",
+            "context_user_id": "text",
+            "context_parent_id": "text",
         }
         constraint = await conn.fetchval(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
@@ -762,3 +764,43 @@ async def test_v012_keeps_existing_chunks(db_pool: asyncpg.Pool, tmp_path: Path)
     assert lengths.count(timedelta(days=7)) >= 3
     assert all(a["range_end"] == b["range_start"] for a, b in pairwise(chunks))
     assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == len(before) + len(after)
+
+
+async def test_v013_with_compressed_rows(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+    """Rows from before V013, compressed or not, have no user or parent id."""
+    await migrate_up_to(db_pool, tmp_path, 12)
+    old = past_hour(60)
+    insert = "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.a', 'old')"
+    await db_pool.executemany(insert, [(old,), (past_hour(1),)])
+    async with db_pool.acquire() as conn:
+        await pause_policy_jobs(conn)
+        await conn.execute(
+            "SELECT compress_chunk(c, if_not_compressed => TRUE) FROM show_chunks('ha_states', "
+            f"older_than => '{past_hour(30).isoformat()}'::timestamptz) c"
+        )
+    await migrate(MigrationManager(db_pool))
+
+    exporter = TimescaleExporter(pool=db_pool)
+    for time in (old + timedelta(minutes=1), past_hour(1) + timedelta(minutes=1)):
+        exporter.enqueue(
+            StateChange(
+                time=time,
+                entity_id="sensor.a",
+                state="new",
+                state_numeric=None,
+                attributes={"unit": "W"},
+                context_id="ctx",
+                context_user_id="user",
+                context_parent_id="parent",
+            )
+        )
+    await exporter.flush()
+
+    rows = await db_pool.fetch(
+        "SELECT state, attributes, context_user_id, context_parent_id "
+        "FROM ha_states_with_attributes ORDER BY time"
+    )
+    assert [tuple(r) for r in rows] == [
+        ("old", None, None, None),
+        ("new", {"unit": "W"}, "user", "parent"),
+    ] * 2

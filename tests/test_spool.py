@@ -157,9 +157,19 @@ def test_record_format() -> None:
         "n": 1.0,
         "a": '{"friendly_name":"Température ☀"}',
         "c": "ctx1",
+        "cu": None,
+        "cp": None,
         "sc": True,
         "o": "snapshot",
     }
+
+
+def test_decode_reads_records_without_the_later_context_ids() -> None:
+    record = json.loads(encode_item(sc(context_user_id="user", context_parent_id="parent")))
+    del record["cu"], record["cp"]
+    item = decode_item(json.dumps(record))
+    assert isinstance(item, StateChange)
+    assert (item.context_id, item.context_user_id, item.context_parent_id) == ("ctx0", None, None)
 
 
 def test_decode_keeps_attributes_as_json_text() -> None:
@@ -202,7 +212,7 @@ async def test_round_trip(tmp_path: Path) -> None:
     items = [
         sc(seq=0, attributes={"friendly_name": "日本語 🌡", "list": ["ä", "ö"]}),
         sc(seq=1, attributes=None, state=None, state_numeric=None, context_id=None),
-        sc(seq=2, is_state_change=None),
+        sc(seq=2, is_state_change=None, context_user_id="user", context_parent_id="parent"),
     ]
     assert await spool.append(items) == 3
     assert spool.pending_records == 3
@@ -215,6 +225,11 @@ async def test_round_trip(tmp_path: Path) -> None:
     assert json.loads(read[0].attributes) == {"friendly_name": "日本語 🌡", "list": ["ä", "ö"]}
     assert read[1].attributes is None and read[1].state is None and read[1].context_id is None
     assert read[2].is_state_change is None
+    assert [(r.context_user_id, r.context_parent_id) for r in read] == [
+        (None, None),
+        (None, None),
+        ("user", "parent"),
+    ]
 
     await spool.delete_segment(seg)
     assert spool.pending_records == 0

@@ -69,6 +69,7 @@ All notable changes to this project will be documented in this file.
 - **Include and label filters** — WP9 of the v0.2.0 plan:
   - New options **Only export these entity patterns** (`included_entity_globs`) and **Only export these domains** (`included_domains`). An entity that matches either is exported, unless an exclusion matches too. The form refuses filters that no current entity matches.
   - New option **Excluded labels** (`excluded_labels`): excludes entities that have one of the labels themselves, or whose device or area has it. Label changes apply at once.
+- **What caused a state change** (`V013__state_context.sql`): `ha_states` stores the Home Assistant user who made a change (`context_user_id`) and the context that caused it (`context_parent_id`), such as an automation's trigger. `ha_states_with_attributes` has both too. Rows from before the upgrade have neither.
 
 ### Fixed
 
