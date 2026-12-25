@@ -294,6 +294,28 @@ async def test_auth_error_during_migration_starts_reauth(
     assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
 
 
+async def test_changed_options_reach_the_backfill_after_the_policies(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The old retention policy could drop what a reopened backfill copies."""
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await hass.async_block_till_done()
+    applied = db.retention.await_count
+
+    async def changed(pool: MagicMock) -> None:
+        assert db.retention.await_count == applied + 1
+
+    with patch.object(runtime.backfill, "async_options_changed", side_effect=changed) as check:
+        hass.config_entries.async_update_entry(
+            config_entry, options={**config_entry.options, "retention_raw_days": 3000}
+        )
+        await hass.async_block_till_done()
+    check.assert_awaited_once_with(runtime.pool)
+
+
 async def test_options_saved_while_applying_policies_are_applied(
     hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
 ) -> None:

@@ -330,6 +330,19 @@ BACKFILL_SET_REFRESHED_SQL = (
     "UPDATE ha_backfill_progress SET refresh_done_until = $2 WHERE task = $1"
 )
 
+# Whether the legacy table has rows in [$1, $2).
+LEGACY_HAS_ROWS_SQL = """
+SELECT EXISTS (SELECT 1 FROM ha_states_legacy
+               WHERE time >= $1::timestamptz AND time < $2::timestamptz)
+"""
+
+# Go back to copying, from $2 down. $3 is where the refresh afterwards ends.
+BACKFILL_REOPEN_SQL = """
+UPDATE ha_backfill_progress
+SET phase = 'copy', copy_done_from = $2, upper_bound = $3, completed_at = NULL
+WHERE task = $1
+"""
+
 BACKFILL_SET_DONE_SQL = """
 UPDATE ha_backfill_progress
 SET phase = 'done', completed_at = NOW()

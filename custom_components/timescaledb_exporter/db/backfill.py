@@ -9,6 +9,9 @@ the idempotent inserts make a repeated window harmless. Once everything is
 copied, the continuous aggregates are refreshed over the copied period, oldest
 first, also resumably.
 
+A finished backfill starts copying again if the raw retention is raised, for as long
+as the legacy table exists.
+
 Live data comes first: the task pauses while the writer isn't connected or the
 disk spool still has records to replay.
 
@@ -45,11 +48,12 @@ from ..const import (
     BackfillPhase,
     WriterState,
 )
-from .aggregates import refresh_aggregates
+from .aggregates import floor_day, refresh_aggregates
 from .sql import (
     BACKFILL_CHUNKS_TO_COMPRESS_SQL,
     BACKFILL_COPY_WINDOW_SQL,
     BACKFILL_READ_PROGRESS_SQL,
+    BACKFILL_REOPEN_SQL,
     BACKFILL_SET_BOUNDS_SQL,
     BACKFILL_SET_COPIED_SQL,
     BACKFILL_SET_DONE_SQL,
@@ -64,7 +68,9 @@ from .sql import (
     LEGACY_CAGG_BUCKET_WIDTHS,
     LEGACY_CAGG_HAS_BUCKETS_BEFORE_SQL,
     LEGACY_CAGGS,
+    LEGACY_HAS_ROWS_SQL,
     LEGACY_TABLE_EXISTS_SQL,
+    RAW_START_SQL,
     REGCLASS_EXISTS_SQL,
 )
 
@@ -121,9 +127,13 @@ def rows_from_status(status: str) -> int:
 
 
 def effective_lower(lower_bound: datetime, retention_raw_days: int, now: datetime) -> datetime:
-    """Return the oldest time worth copying: retention drops anything older."""
+    """Return the oldest time worth copying: retention drops anything older.
+
+    A whole day, so that the aggregates of the oldest day see all of its rows. The
+    retention policy keeps that day too: it only drops chunks that are too old entirely.
+    """
     if retention_raw_days > 0:
-        return max(lower_bound, now - timedelta(days=retention_raw_days))
+        return max(lower_bound, floor_day(now - timedelta(days=retention_raw_days)))
     return lower_bound
 
 
@@ -259,6 +269,7 @@ class LegacyBackfill:
         self._live_poll = live_poll
         self._task: asyncio.Task[None] | None = None
         self._failures = 0
+        self._recheck = False  # the options changed since the last run started
         self.gave_up = False
         self.progress: BackfillProgress | None = None
         # Test hook: called after each committed copy window.
@@ -298,11 +309,23 @@ class LegacyBackfill:
 
     async def async_on_ready(self, pool: asyncpg.Pool) -> None:
         """Supervisor ready callback: start the task unless it's running or finished."""
-        if self.running or self.gave_up or self.backfill_phase == BackfillPhase.DONE:
+        if self.running or self.gave_up:
+            return
+        if self.backfill_phase == BackfillPhase.DONE and not self._recheck:
             return
         self._task = self._entry.async_create_background_task(
             self._hass, self.run(pool), "timescaledb_exporter legacy backfill"
         )
+
+    async def async_options_changed(self, pool: asyncpg.Pool | None) -> None:
+        """Check whether a longer raw retention wants more of the legacy data.
+
+        Call it once the new retention policy is in place, or the old one could drop
+        what's copied. Without a pool, the check waits for the next ready callback.
+        """
+        self._recheck = True  # a run in progress checks again before it ends
+        if pool is not None:
+            await self.async_on_ready(pool)
 
     async def stop(self) -> None:
         """Cancel the task; progress is saved after every window, so it resumes later."""
@@ -315,6 +338,7 @@ class LegacyBackfill:
     async def run(self, pool: asyncpg.Pool) -> None:
         """Run the backfill to completion, retrying failed runs from the saved progress."""
         while True:
+            self._recheck = False
             try:
                 await self.run_once(pool)
             except asyncio.CancelledError:
@@ -357,7 +381,8 @@ class LegacyBackfill:
                 continue
             self._failures = 0
             ir.async_delete_issue(self._hass, DOMAIN, ISSUE_BACKFILL_FAILED)
-            return
+            if not self._recheck:
+                return
 
     async def run_once(self, pool: asyncpg.Pool) -> None:
         """Take the advisory lock on a dedicated connection and advance the backfill."""
@@ -381,7 +406,11 @@ class LegacyBackfill:
         if progress.phase == BackfillPhase.DONE:
             if not await self._legacy_exists(conn):
                 ir.async_delete_issue(self._hass, DOMAIN, ISSUE_LEGACY_DATA_READY_TO_DROP)
-            return
+                return
+            if not await self._reopen(conn):
+                return
+            progress = self.progress
+            assert progress is not None
 
         if not await self._legacy_exists(conn):
             _LOGGER.debug("No ha_states_legacy table; nothing to backfill")
@@ -400,14 +429,20 @@ class LegacyBackfill:
             progress = await self._read(conn)
             assert progress is not None
             _LOGGER.info(
-                "Starting the legacy backfill: copying %s to %s into the v2 table, newest first",
-                bounds["lo"].isoformat(),
+                "Starting the legacy backfill: copying %s to %s into the v2 table, newest first%s",
+                self._effective_lower(bounds["lo"]).isoformat(),
                 bounds["hi"].isoformat(),
+                self._retention_note(bounds["lo"]),
             )
 
-        if progress.phase == BackfillPhase.COPY:
-            await self._copy(conn)
-        await self._refresh(conn)
+        while True:
+            assert self.progress is not None
+            if self.progress.phase == BackfillPhase.COPY:
+                await self._copy(conn)
+            await self._refresh(conn)
+            # The retention may have been raised since the copy ended.
+            if not await self._reopen(conn):
+                break
         await self._set_done(conn)
         assert self.progress is not None
         _LOGGER.info(
@@ -426,6 +461,46 @@ class LegacyBackfill:
             severity=ir.IssueSeverity.WARNING,
             translation_key=ISSUE_LEGACY_DATA_READY_TO_DROP,
         )
+
+    async def _reopen(self, conn: asyncpg.Connection) -> bool:
+        """Go back to copying if the retention asks for legacy rows that aren't copied.
+
+        That's the case after raising it. If it was lowered before, the retention
+        policy has dropped copied rows as well, so where the copy ended isn't enough:
+        ``ha_states`` can't be complete before its oldest chunk.
+        """
+        progress = self.progress
+        assert progress is not None
+        if (
+            progress.lower_bound is None
+            or progress.upper_bound is None
+            or progress.copy_done_from is None
+        ):
+            return False
+        lower = self._effective_lower(progress.lower_bound)
+        upper = progress.upper_bound
+        raw_start = await conn.fetchval(RAW_START_SQL)
+        complete_from = upper if raw_start is None else max(progress.copy_done_from, raw_start)
+        copy_from = min(complete_from, upper)
+        if copy_from <= lower or not await conn.fetchval(
+            LEGACY_HAS_ROWS_SQL, lower, copy_from, timeout=COPY_TIMEOUT
+        ):
+            return False
+        if raw_start is None or complete_from > upper:
+            # Rows written since the upgrade were dropped as well, and nothing has them
+            # any more. Don't refresh the day of the upgrade: its aggregates would lose
+            # the part after it.
+            upper = floor_day(upper)
+        await conn.execute(BACKFILL_REOPEN_SQL, BACKFILL_TASK, copy_from, upper)
+        await self._read(conn)
+        ir.async_delete_issue(self._hass, DOMAIN, ISSUE_LEGACY_DATA_READY_TO_DROP)
+        _LOGGER.info(
+            "Resuming the legacy backfill for the current raw data retention: copying %s to %s%s",
+            lower.isoformat(),
+            copy_from.isoformat(),
+            self._retention_note(progress.lower_bound),
+        )
+        return True
 
     async def _copy(self, conn: asyncpg.Connection) -> None:
         """Copy day-windows from newest to oldest until the effective lower bound."""
@@ -500,12 +575,20 @@ class LegacyBackfill:
         """Refresh the aggregates over the copied period, oldest first, in 30-day steps."""
         progress = self.progress
         assert progress is not None
-        if progress.upper_bound is None or progress.refresh_done_until is None:
+        if (
+            progress.lower_bound is None
+            or progress.upper_bound is None
+            or progress.refresh_done_until is None
+        ):
             return
         while progress.refresh_done_until < progress.upper_bound:
             await self._wait_for_live()
-            step_end = min(progress.refresh_done_until + REFRESH_STEP, progress.upper_bound)
-            await refresh_aggregates(conn, progress.refresh_done_until, step_end)
+            # The raw data may have been dropped since it was copied (the retention was
+            # lowered, or a day has passed): refreshing would empty the aggregates there.
+            start = max(progress.refresh_done_until, self._effective_lower(progress.lower_bound))
+            step_end = min(start + REFRESH_STEP, progress.upper_bound)
+            if start < step_end:
+                await refresh_aggregates(conn, start, step_end)
             await conn.execute(BACKFILL_SET_REFRESHED_SQL, BACKFILL_TASK, step_end)
             progress.refresh_done_until = step_end
 
@@ -526,6 +609,13 @@ class LegacyBackfill:
     def _effective_lower(self, lower_bound: datetime) -> datetime:
         days = self._entry.options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS)
         return effective_lower(lower_bound, days, datetime.now(UTC))
+
+    def _retention_note(self, lower_bound: datetime) -> str:
+        """Say so, for the log, if the retention leaves out some of the legacy data."""
+        if self._effective_lower(lower_bound) <= lower_bound:
+            return ""
+        days = self._entry.options.get(CONF_RETENTION_RAW_DAYS, DEFAULT_RETENTION_RAW_DAYS)
+        return f" (older data is left out: raw data is kept for {days} days)"
 
     def _live_ok(self) -> bool:
         spool_pending = self._spool.pending_records if self._spool is not None else 0

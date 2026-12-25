@@ -46,7 +46,8 @@ def test_rows_from_status() -> None:
 
 def test_effective_lower() -> None:
     lower = NOW - timedelta(days=500)
-    assert effective_lower(lower, 365, NOW) == NOW - timedelta(days=365)
+    # The whole day the retention starts in
+    assert effective_lower(lower, 365, NOW) == datetime(2025, 12, 19, tzinfo=UTC)
     assert effective_lower(lower, 0, NOW) == lower  # keep forever
     recent = NOW - timedelta(days=10)
     assert effective_lower(recent, 365, NOW) == recent
@@ -88,7 +89,7 @@ def test_progress_values() -> None:
 
 def test_progress_uses_retention() -> None:
     backfill = make_backfill(**{CONF_RETENTION_RAW_DAYS: 10})
-    upper = datetime.now(UTC)
+    upper = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     backfill.progress = BackfillProgress(
         phase="copy",
         lower_bound=upper - timedelta(days=1000),  # older than retention: not copied
@@ -200,6 +201,38 @@ async def test_on_ready_starts_once() -> None:
         backfill.progress = BackfillProgress(phase="done")
         await backfill.async_on_ready(MagicMock())  # finished
         assert entry.async_create_background_task.call_count == 1
+
+
+async def test_changed_options_check_a_finished_backfill_again() -> None:
+    backfill = make_backfill()
+    backfill.progress = BackfillProgress(phase="done")
+    create_task = backfill._entry.async_create_background_task
+    create_task.side_effect = lambda hass, coro, name: coro.close() or MagicMock()
+
+    await backfill.async_on_ready(MagicMock())
+    create_task.assert_not_called()
+    await backfill.async_options_changed(None)  # no database: wait for it
+    create_task.assert_not_called()
+    await backfill.async_on_ready(MagicMock())
+    create_task.assert_called_once()
+
+
+async def test_options_changed_during_a_run_are_checked_before_it_ends() -> None:
+    backfill = make_backfill(MagicMock())
+    runs = 0
+
+    async def run_once(pool: Any) -> None:
+        nonlocal runs
+        runs += 1
+        if runs == 1:
+            await backfill.async_options_changed(None)
+
+    with (
+        patch.object(backfill, "run_once", run_once),
+        patch("custom_components.timescaledb_exporter.db.backfill.ir"),
+    ):
+        await backfill.run(MagicMock())
+    assert runs == 2
 
 
 async def test_housekeeping_skips_without_pool() -> None:

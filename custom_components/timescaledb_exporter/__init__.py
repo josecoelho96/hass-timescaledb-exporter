@@ -342,8 +342,11 @@ async def _async_options_updated(
     # Policies are applied now if the database is ready; otherwise the next
     # migration cycle applies the current options.
     try:
-        if not await runtime.supervisor.async_apply_policies():
+        applied = await runtime.supervisor.async_apply_policies()
+        if not applied:
             _LOGGER.debug("Database not ready; policies will be applied once it is")
+        # After the policies: the old retention could drop what this copies.
+        await runtime.backfill.async_options_changed(runtime.pool if applied else None)
     except Exception:
         _LOGGER.exception("Failed to apply updated policies to TimescaleDB")
 

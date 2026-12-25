@@ -40,13 +40,13 @@ _RETRYABLE_ERRORS = (
 )
 
 
-def _floor_day(value: datetime) -> datetime:
+def floor_day(value: datetime) -> datetime:
     value = value.astimezone(UTC)
     return value.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _ceil_day(value: datetime) -> datetime:
-    floored = _floor_day(value)
+    floored = floor_day(value)
     return floored if floored == value.astimezone(UTC) else floored + timedelta(days=1)
 
 
@@ -59,7 +59,7 @@ def refresh_window(
     capped at ``now - 1 hour``. TimescaleDB only refreshes whole buckets.
     """
     now = now or datetime.now(UTC)
-    lo = _floor_day(start)
+    lo = floor_day(start)
     hi = min(_ceil_day(end), now - REFRESH_END_LAG)
     if hi <= lo:
         return None
