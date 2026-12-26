@@ -108,6 +108,8 @@ def encode_item(item: QueueItem) -> str:
         "n": item.state_numeric,
         "a": serialize_attributes(item.attributes),
         "c": item.context_id,
+        "cu": item.context_user_id,
+        "cp": item.context_parent_id,
         "sc": item.is_state_change,
         "o": str(item.origin),
     }
@@ -160,6 +162,9 @@ def decode_item(line: str) -> QueueItem:
         context_id=context_id,
         is_state_change=is_state_change,
         origin=Origin(record.get("o", Origin.LIVE)),
+        # Missing in files spooled by an earlier version.
+        context_user_id=_optional_text(record, "cu"),
+        context_parent_id=_optional_text(record, "cp"),
     )
 
 

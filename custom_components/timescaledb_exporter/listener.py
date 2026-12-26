@@ -21,15 +21,18 @@ def state_change_from_state(
     state: State, *, is_state_change: bool | None, origin: Origin = Origin.LIVE
 ) -> StateChange:
     """Build the queue item for a Home Assistant state."""
+    context = state.context
     return StateChange(
         time=state.last_updated,
         entity_id=state.entity_id,
         state=state.state,
         state_numeric=parse_state_numeric(state.state),
         attributes=dict(state.attributes) if state.attributes else {},
-        context_id=state.context.id if state.context else None,
+        context_id=context.id if context else None,
         is_state_change=is_state_change,
         origin=origin,
+        context_user_id=context.user_id if context else None,
+        context_parent_id=context.parent_id if context else None,
     )
 
 

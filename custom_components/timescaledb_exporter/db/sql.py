@@ -21,11 +21,12 @@ WRITE_STATES_SQL = """
 WITH input AS (
     SELECT t.time, t.entity_id, t.state, t.state_numeric,
            t.attributes_json::jsonb AS attributes,
-           t.context_id, t.is_state_change, t.origin
+           t.context_id, t.is_state_change, t.origin,
+           t.context_user_id, t.context_parent_id
     FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::float8[],
-                $5::text[], $6::text[], $7::bool[], $8::text[])
+                $5::text[], $6::text[], $7::bool[], $8::text[], $9::text[], $10::text[])
          AS t(time, entity_id, state, state_numeric, attributes_json,
-              context_id, is_state_change, origin)
+              context_id, is_state_change, origin, context_user_id, context_parent_id)
 ),
 hashed AS (
     SELECT *, CASE WHEN attributes IS NULL THEN NULL
@@ -41,9 +42,10 @@ ins_attrs AS (
         WHERE ha_state_attributes.last_used < EXCLUDED.last_used
 )
 INSERT INTO ha_states (time, entity_id, state, state_numeric, attributes_id,
-                       context_id, is_state_change, origin)
+                       context_id, is_state_change, origin,
+                       context_user_id, context_parent_id)
 SELECT time, entity_id, state, state_numeric, attributes_id,
-       context_id, is_state_change, origin
+       context_id, is_state_change, origin, context_user_id, context_parent_id
 FROM hashed
 ON CONFLICT (entity_id, time) DO NOTHING
 """

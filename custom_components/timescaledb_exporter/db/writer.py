@@ -132,6 +132,8 @@ class StateChange:
     # True if old_state is None or the state string changed; None = unknown.
     is_state_change: bool | None = None
     origin: Origin = Origin.LIVE
+    context_user_id: str | None = None  # the user who made the change
+    context_parent_id: str | None = None  # the context that caused this one
 
 
 @dataclass(frozen=True, slots=True)
@@ -739,6 +741,8 @@ class TimescaleExporter:
         context_ids: list[str | None] = []
         state_changes: list[bool | None] = []
         origins: list[str] = []
+        user_ids: list[str | None] = []
+        parent_ids: list[str | None] = []
         for r in rows:
             times.append(r.time)
             entity_ids.append(sanitize_text(r.entity_id))
@@ -755,6 +759,8 @@ class TimescaleExporter:
             context_ids.append(sanitize_text(r.context_id))
             state_changes.append(r.is_state_change)
             origins.append(str(r.origin))
+            user_ids.append(sanitize_text(r.context_user_id))
+            parent_ids.append(sanitize_text(r.context_parent_id))
 
         async with pool.acquire() as conn:
             status = await conn.execute(
@@ -767,6 +773,8 @@ class TimescaleExporter:
                 context_ids,
                 state_changes,
                 origins,
+                user_ids,
+                parent_ids,
                 timeout=STATEMENT_TIMEOUT,
             )
 
