@@ -209,13 +209,6 @@ async def test_backfill_copies_everything(
         )
         assert changes == temp_changes
 
-        # 30-day-old copied chunks are past the 7-day compression age
-        compressed = await conn.fetchval(
-            "SELECT COUNT(*) FROM timescaledb_information.chunks "
-            "WHERE hypertable_name = 'ha_states' AND is_compressed"
-        )
-        assert compressed >= DAYS
-
         # Legacy data is kept until drop_legacy_data
         assert await legacy_objects(conn) == {"ha_states_legacy", *LEGACY_CAGGS}
 
@@ -225,6 +218,34 @@ async def test_backfill_copies_everything(
     # A finished backfill doesn't run again
     await backfill.run(db_pool)
     assert len(issues.async_create_issue.call_args_list) == 1
+
+
+async def test_backfill_compresses_chunks_once_they_are_complete(
+    db_pool: asyncpg.Pool, tmp_path: Path, base: datetime
+) -> None:
+    """Days are copied newest first into 7-day chunks, compressed when all 7 are in."""
+    await migrate_up_to(db_pool, tmp_path, 7)
+    days = 24  # at least two whole chunks, wherever their boundaries fall
+    start = base - timedelta(days=days)
+    await db_pool.executemany(
+        "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.a', $2)",
+        [(start + timedelta(hours=6 * i), str(i)) for i in range(days * 4)],
+    )
+    await migrate(MigrationManager(db_pool))
+    async with db_pool.acquire() as conn:
+        await pause_policy_jobs(conn)
+    await make_backfill().run(db_pool)
+
+    chunks = await db_pool.fetch(
+        "SELECT range_start, range_end, is_compressed FROM timescaledb_information.chunks "
+        "WHERE hypertable_name = 'ha_states' ORDER BY range_start"
+    )
+    assert {c["range_end"] - c["range_start"] for c in chunks} == {timedelta(days=7)}
+    # The oldest chunk may start before the data: it's left for the compression policy.
+    complete = [c for c in chunks if c["range_start"] >= start]
+    assert len(complete) >= 2
+    assert all(c["is_compressed"] for c in complete)
+    assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == days * 4
 
 
 async def test_backfill_resumes_after_interruption(
@@ -471,7 +492,7 @@ async def _set_phase(conn: asyncpg.Connection, phase: str) -> None:
 
 async def test_attribute_gc(db_pool: asyncpg.Pool) -> None:
     await migrate(MigrationManager(db_pool))
-    ages = {"keep_1": 1, "keep_366": 366, "keep_367": 367, "drop_368": 368, "drop_900": 900}
+    ages = {"keep_1": 1, "keep_366": 366, "keep_374": 374, "drop_375": 375, "drop_900": 900}
     async with db_pool.acquire() as conn:
         await pause_policy_jobs(conn)
         today = await conn.fetchval("SELECT CURRENT_DATE")
@@ -485,7 +506,7 @@ async def test_attribute_gc(db_pool: asyncpg.Pool) -> None:
         # batch=1 exercises the batching loop
         assert await gc_attributes(conn, 365, batch=1) == 2
         left = await conn.fetch("SELECT attributes->>'name' AS name FROM ha_state_attributes")
-        assert {r["name"] for r in left} == {"keep_1", "keep_366", "keep_367"}
+        assert {r["name"] for r in left} == {"keep_1", "keep_366", "keep_374"}
 
 
 async def test_housekeeping_run_once(db_pool: asyncpg.Pool) -> None:

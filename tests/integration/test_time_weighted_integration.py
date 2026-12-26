@@ -231,6 +231,16 @@ async def test_existing_history_is_filled_by_housekeeping(migrated: asyncpg.Pool
         assert not await fill_time_weighted(conn)
 
 
+async def test_chunks_are_as_long_as_the_hourly_aggregates(pool: asyncpg.Pool) -> None:
+    rows = await pool.fetch(
+        "SELECT d.time_interval FROM timescaledb_information.continuous_aggregates c "
+        "JOIN timescaledb_information.dimensions d "
+        "ON d.hypertable_name = c.materialization_hypertable_name "
+        "WHERE c.view_name IN ('ha_states_hourly', 'ha_states_hourly_tw')"
+    )
+    assert [r["time_interval"] for r in rows] == [timedelta(days=10)] * 2
+
+
 async def test_retention_follows_the_hourly_option(pool: asyncpg.Pool) -> None:
     async def retention() -> str | None:
         return await pool.fetchval(

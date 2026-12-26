@@ -94,6 +94,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **`ha_states` uses 7-day chunks instead of 1-day** (V012). Reading an entity over weeks or months opens fewer chunks: on a production copy, 8 weeks of a typical entity took 3 ms instead of 11. The last 7–14 days stay uncompressed by default instead of 7–8, and raw data is dropped a week at a time. Chunks that already exist keep their size.
+- Unused attributes are deleted 9 days after the raw retention instead of 2, since raw data can now stay up to 7 days longer.
 - The minimum Home Assistant version is now 2025.2.0, the first release on Python 3.13 (0.1.1 declared 2024.1.0, but never worked before 2024.4: the config flow failed to load because `ConfigFlowResult` doesn't exist there). CI tests the minimum, the newest release for Python 3.13 and the newest release overall.
 - asyncpg 0.32.0 (was 0.31.0).
 - `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.

@@ -32,7 +32,9 @@ _LOGGER = logging.getLogger(__name__)
 FIRST_RUN_DELAY = 600.0  # seconds after the first READY
 INTERVAL = 86400.0  # seconds between runs
 GC_BATCH = 10_000
-GC_SLACK_DAYS = 2  # beyond the raw retention
+# Beyond the raw retention: a 7-day chunk is dropped once all of it is too old, plus 2
+# days for rows written around midnight and the retention job's schedule.
+GC_SLACK_DAYS = 7 + 2
 GC_TIMEOUT = 300  # seconds, per batch
 DEAD_LETTER_DAYS = 30
 

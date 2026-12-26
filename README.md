@@ -12,7 +12,7 @@ A Home Assistant custom integration that exports **all state changes** to [Times
 - **Connection recovery** — Automatic retry with exponential backoff on transient database errors
 - **Automatic schema management** — 7 versioned SQL migrations create hypertables, indexes, compression, continuous aggregates, and retention policies
 - **TimescaleDB-native features**:
-  - **Hypertables** with configurable chunk intervals
+  - **Hypertables** with 7-day chunks
   - **Compression** (90%+ storage reduction) with `segmentby=entity_id, orderby=time DESC`
   - **Continuous aggregates** — hierarchical 5-min → hourly → daily pre-computed statistics (avg, min, max, count, first, last) plus hourly/daily state change counts
   - **Time-weighted averages** — duty cycles and fair averages for sensors that report irregularly (needs the `timescaledb_toolkit` extension)
@@ -83,8 +83,8 @@ After setup, click **Configure** on the integration to adjust:
 | Excluded entity patterns | _(empty)_ | Glob patterns to exclude (one per line, e.g. `sensor.weather_*`) |
 | Excluded domains | _(empty)_ | Domains to exclude (comma-separated, e.g. `automation,script`) |
 | Excluded labels | _(empty)_ | Excludes entities with one of these labels, or whose device or area has it |
-| Compress after (days) | 7 | Compress data chunks older than N days |
-| Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever) |
+| Compress after (days) | 7 | Compress data chunks older than N days. Chunks hold 7 days, so the last 7–14 days stay uncompressed by default |
+| Keep raw data (days) | 365 | Drop raw data older than N days (0 = forever). It's dropped a week at a time, so it can stay up to 7 days longer |
 | Keep hourly aggregates (days) | 730 | Retention for hourly summaries |
 | Keep daily aggregates (days) | 0 | Retention for daily summaries (0 = forever) |
 | Event types to export | _(empty)_ | Home Assistant events to store in `ha_events` (one per line, e.g. `automation_triggered`). See [Events](#events) |

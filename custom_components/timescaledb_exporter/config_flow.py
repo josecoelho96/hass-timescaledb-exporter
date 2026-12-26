@@ -30,7 +30,6 @@ import voluptuous as vol
 
 from .const import (
     CONF_BATCH_SIZE,
-    CONF_CHUNK_INTERVAL_HOURS,
     CONF_COMPRESSION_AFTER_DAYS,
     CONF_DATABASE,
     CONF_EXCLUDED_DOMAINS,
@@ -312,7 +311,6 @@ class TimescaleDBExporterOptionsFlow(OptionsFlow):
                 CONF_RETENTION_HOURLY_DAYS,
                 CONF_RETENTION_DAILY_DAYS,
                 CONF_RETENTION_EVENTS_DAYS,
-                CONF_CHUNK_INTERVAL_HOURS,
                 CONF_SPOOL_MAX_MB,
             ):
                 if key in user_input:

@@ -10,6 +10,7 @@ Requires a running TimescaleDB instance (see docker-compose.yml).
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 import shutil
 
@@ -739,3 +740,25 @@ async def test_v008_state_changes_exclude_attribute_only_updates(db_pool: asyncp
                 ("off", 1),
                 ("on", 2),
             ], view
+
+
+async def test_v012_keeps_existing_chunks(db_pool: asyncpg.Pool, tmp_path: Path) -> None:
+    """Existing 1-day chunks stay; a new chunk is 7 days, or shorter next to an old one."""
+    await migrate_up_to(db_pool, tmp_path, 11)
+    base = past_hour(60).replace(hour=0)
+    insert = "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.a', $2)"
+    before = [(base + timedelta(days=d), f"old {d}") for d in range(3)]
+    await db_pool.executemany(insert, before)
+    await migrate(MigrationManager(db_pool))
+    after = [(base + timedelta(days=d, hours=1), f"new {d}") for d in range(30)]
+    await db_pool.executemany(insert, after)
+
+    chunks = await db_pool.fetch(
+        "SELECT range_start, range_end FROM timescaledb_information.chunks "
+        "WHERE hypertable_name = 'ha_states' ORDER BY range_start"
+    )
+    lengths = [c["range_end"] - c["range_start"] for c in chunks]
+    assert lengths[:3] == [timedelta(days=1)] * 3
+    assert lengths.count(timedelta(days=7)) >= 3
+    assert all(a["range_end"] == b["range_start"] for a, b in pairwise(chunks))
+    assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == len(before) + len(after)
