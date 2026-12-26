@@ -212,14 +212,14 @@ class ConnectionSupervisor:
             _LOGGER.debug("Pool didn't close cleanly; terminating it", exc_info=True)
             pool.terminate()
 
-    def request_remigrate(self) -> None:
+    def request_remigrate(self, reason: str = "A TimescaleDB table is missing") -> None:
         """Re-run migrations and policies, e.g. after the database was recreated.
 
         Safe to call repeatedly: requests made outside READY are ignored, since
         a migration cycle is already pending or under way.
         """
         if self.state == SupervisorState.READY and not self._remigrate.is_set():
-            _LOGGER.warning("A TimescaleDB table is missing; re-running migrations")
+            _LOGGER.warning("%s; re-running migrations", reason)
             self._remigrate.set()
 
     @property

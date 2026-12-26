@@ -61,7 +61,9 @@ from .sql import (
     BACKFILL_START_REFRESH_SQL,
     BACKFILL_TASK,
     BACKFILL_TRY_LOCK_SQL,
+    BACKFILL_UNLOCK_SQL,
     COMPRESS_CHUNK_SQL,
+    DAY_HAS_DROPPED_ROWS_SQL,
     DROP_LEGACY_CAGG_SQL,
     DROP_LEGACY_TABLE_SQL,
     LEGACY_BOUNDS_SQL,
@@ -70,7 +72,7 @@ from .sql import (
     LEGACY_CAGGS,
     LEGACY_HAS_ROWS_SQL,
     LEGACY_TABLE_EXISTS_SQL,
-    RAW_START_SQL,
+    RAW_CHUNK_RANGES_SQL,
     REGCLASS_EXISTS_SQL,
 )
 
@@ -87,6 +89,7 @@ COPY_WINDOW = timedelta(days=1)
 COPY_TIMEOUT = 900  # seconds, per window
 REFRESH_STEP = timedelta(days=30)
 DROP_TIMEOUT = 600  # seconds; waits for locks held by policy jobs
+DROP_LOCK_ATTEMPTS = 10  # one per second; a finished backfill only checks for more to copy
 WINDOW_PAUSE = 0.5  # seconds between windows
 LIVE_POLL = 5.0  # seconds between checks while paused for live data
 CLOSE_TIMEOUT = 5  # seconds to wait for a cancelled query to end when closing
@@ -205,14 +208,37 @@ async def drop_legacy_data(conn: asyncpg.Connection, include_aggregates: bool) -
     ``include_aggregates``, while a legacy aggregate holds buckets older than
     what was copied: that history exists nowhere else, and dropping the table
     drops the aggregates built on it. Returns False if there was nothing left
-    to drop.
+    to drop. Holds the backfill's lock, so a finished backfill can't start copying
+    again meanwhile.
     """
+    await _require_done(conn)
+    for _ in range(DROP_LOCK_ATTEMPTS):
+        if await conn.fetchval(BACKFILL_TRY_LOCK_SQL):
+            break
+        await asyncio.sleep(1)
+    else:
+        await _require_done(conn)
+        raise LegacyDropRefused("backfill_not_done", {"phase": "unknown"})
+    try:
+        return await _drop_if_copied(conn, include_aggregates, await _require_done(conn))
+    finally:
+        # If the connection is gone, so is the lock.
+        with contextlib.suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+            await conn.execute(BACKFILL_UNLOCK_SQL)
+
+
+async def _require_done(conn: asyncpg.Connection) -> BackfillProgress:
     progress = await read_progress(conn)
     if progress is None or progress.phase != BackfillPhase.DONE:
         raise LegacyDropRefused(
             "backfill_not_done", {"phase": progress.phase if progress else "unknown"}
         )
+    return progress
 
+
+async def _drop_if_copied(
+    conn: asyncpg.Connection, include_aggregates: bool, progress: BackfillProgress
+) -> bool:
     caggs = await _existing_legacy_caggs(conn)
     if not caggs and not await conn.fetchval(LEGACY_TABLE_EXISTS_SQL):
         return False
@@ -389,7 +415,9 @@ class LegacyBackfill:
         conn = await pool.acquire()
         try:
             if not await conn.fetchval(BACKFILL_TRY_LOCK_SQL):
-                _LOGGER.info("Another legacy backfill holds the lock; not starting one here")
+                _LOGGER.info(
+                    "The legacy data is being copied or dropped elsewhere; not starting here"
+                )
                 return
             await self._backfill(conn)
         finally:
@@ -439,6 +467,9 @@ class LegacyBackfill:
             assert self.progress is not None
             if self.progress.phase == BackfillPhase.COPY:
                 await self._copy(conn)
+            # Before the refresh, which would empty the aggregates of dropped rows.
+            if await self._reopen(conn):
+                continue
             await self._refresh(conn)
             # The retention may have been raised since the copy ended.
             if not await self._reopen(conn):
@@ -463,11 +494,10 @@ class LegacyBackfill:
         )
 
     async def _reopen(self, conn: asyncpg.Connection) -> bool:
-        """Go back to copying if the retention asks for legacy rows that aren't copied.
+        """Go back to copying if ``ha_states`` lacks legacy rows the retention asks for.
 
-        That's the case after raising it. If it was lowered before, the retention
-        policy has dropped copied rows as well, so where the copy ended isn't enough:
-        ``ha_states`` can't be complete before its oldest chunk.
+        That's the case after raising it. If it was lowered before, the retention policy
+        has dropped copied rows as well.
         """
         progress = self.progress
         assert progress is not None
@@ -478,20 +508,12 @@ class LegacyBackfill:
         ):
             return False
         lower = self._effective_lower(progress.lower_bound)
-        upper = progress.upper_bound
-        raw_start = await conn.fetchval(RAW_START_SQL)
-        complete_from = upper if raw_start is None else max(progress.copy_done_from, raw_start)
-        copy_from = min(complete_from, upper)
-        if copy_from <= lower or not await conn.fetchval(
-            LEGACY_HAS_ROWS_SQL, lower, copy_from, timeout=COPY_TIMEOUT
-        ):
+        copy_from = await self._missing_until(
+            conn, lower, progress.copy_done_from, progress.upper_bound
+        )
+        if copy_from is None:
             return False
-        if raw_start is None or complete_from > upper:
-            # Rows written since the upgrade were dropped as well, and nothing has them
-            # any more. Don't refresh the day of the upgrade: its aggregates would lose
-            # the part after it.
-            upper = floor_day(upper)
-        await conn.execute(BACKFILL_REOPEN_SQL, BACKFILL_TASK, copy_from, upper)
+        await conn.execute(BACKFILL_REOPEN_SQL, BACKFILL_TASK, copy_from)
         await self._read(conn)
         ir.async_delete_issue(self._hass, DOMAIN, ISSUE_LEGACY_DATA_READY_TO_DROP)
         _LOGGER.info(
@@ -501,6 +523,39 @@ class LegacyBackfill:
             self._retention_note(progress.lower_bound),
         )
         return True
+
+    async def _missing_until(
+        self, conn: asyncpg.Connection, lower: datetime, copied_from: datetime, upper: datetime
+    ) -> datetime | None:
+        """Return the end of the newest range in [lower, upper) with legacy rows to copy."""
+        dropped_until = await self._dropped_until(conn, max(copied_from, lower), upper)
+        if dropped_until is not None:
+            return dropped_until
+        if lower < copied_from and await self._legacy_has_rows(conn, lower, copied_from):
+            return copied_from
+        return None
+
+    async def _dropped_until(
+        self, conn: asyncpg.Connection, copied_from: datetime, upper: datetime
+    ) -> datetime | None:
+        """Return the end of the newest range in [copied_from, upper) that was dropped.
+
+        The retention policy drops whole chunks, so that's where legacy rows have no
+        chunk in ``ha_states``. Any new row in the range recreates its chunk and hides
+        this, so it's checked before each window is copied.
+        """
+        end = upper
+        for chunk in await conn.fetch(RAW_CHUNK_RANGES_SQL, copied_from, upper):
+            if await self._legacy_has_rows(conn, chunk["range_end"], end):
+                return end
+            end = min(end, chunk["range_start"])
+        return end if await self._legacy_has_rows(conn, copied_from, end) else None
+
+    @staticmethod
+    async def _legacy_has_rows(conn: asyncpg.Connection, start: datetime, end: datetime) -> bool:
+        if start >= end:
+            return False
+        return bool(await conn.fetchval(LEGACY_HAS_ROWS_SQL, start, end, timeout=COPY_TIMEOUT))
 
     async def _copy(self, conn: asyncpg.Connection) -> None:
         """Copy day-windows from newest to oldest until the effective lower bound."""
@@ -515,6 +570,14 @@ class LegacyBackfill:
             if progress.copy_done_from <= lower:
                 break
             await self._wait_for_live()
+
+            dropped_until = await self._dropped_until(
+                conn, progress.copy_done_from, progress.upper_bound
+            )
+            if dropped_until is not None:
+                # The retention was lowered and raised again before the copy went on.
+                await conn.execute(BACKFILL_REOPEN_SQL, BACKFILL_TASK, dropped_until)
+                progress.copy_done_from = dropped_until
 
             win_end = progress.copy_done_from
             win_start = max(win_end - COPY_WINDOW, lower)
@@ -581,12 +644,18 @@ class LegacyBackfill:
             or progress.refresh_done_until is None
         ):
             return
-        while progress.refresh_done_until < progress.upper_bound:
+        end = progress.upper_bound
+        last_day = floor_day(end)
+        if await conn.fetchval(DAY_HAS_DROPPED_ROWS_SQL, last_day, timeout=COPY_TIMEOUT):
+            # Rows written after the upgrade on that day were dropped, and nothing has
+            # them any more. The day's aggregates would lose them.
+            end = last_day
+        while progress.refresh_done_until < end:
             await self._wait_for_live()
             # The raw data may have been dropped since it was copied (the retention was
             # lowered, or a day has passed): refreshing would empty the aggregates there.
             start = max(progress.refresh_done_until, self._effective_lower(progress.lower_bound))
-            step_end = min(start + REFRESH_STEP, progress.upper_bound)
+            step_end = min(start + REFRESH_STEP, end)
             if start < step_end:
                 await refresh_aggregates(conn, start, step_end)
             await conn.execute(BACKFILL_SET_REFRESHED_SQL, BACKFILL_TASK, step_end)

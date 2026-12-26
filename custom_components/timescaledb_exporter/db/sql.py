@@ -296,6 +296,8 @@ BACKFILL_TASK = "legacy_states_v2"
 # It is freed when the backfill closes its connection.
 BACKFILL_TRY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('ha_backfill'))"
 
+BACKFILL_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('ha_backfill'))"
+
 BACKFILL_READ_PROGRESS_SQL = """
 SELECT phase, lower_bound, upper_bound, copy_done_from, refresh_done_until,
        rows_copied, completed_at
@@ -336,11 +338,57 @@ SELECT EXISTS (SELECT 1 FROM ha_states_legacy
                WHERE time >= $1::timestamptz AND time < $2::timestamptz)
 """
 
-# Go back to copying, from $2 down. $3 is where the refresh afterwards ends.
+# ha_states chunks that overlap [$1, $2), newest first.
+RAW_CHUNK_RANGES_SQL = """
+SELECT range_start, range_end FROM timescaledb_information.chunks
+WHERE hypertable_schema = current_schema() AND hypertable_name = 'ha_states'
+  AND range_end > $1::timestamptz AND range_start < $2::timestamptz
+ORDER BY range_start DESC
+"""
+
+# Go back to copying, from $2 down.
 BACKFILL_REOPEN_SQL = """
 UPDATE ha_backfill_progress
-SET phase = 'copy', copy_done_from = $2, upper_bound = $3, completed_at = NULL
+SET phase = 'copy', copy_done_from = $2, completed_at = NULL
 WHERE task = $1
+"""
+
+# Whether refreshing the day $1 would lose data: the aggregates count more rows than
+# ha_states still has, since the retention policy has dropped some of them.
+DAY_HAS_DROPPED_ROWS_SQL = """
+WITH raw AS (
+    SELECT time_bucket('1 hour', time) AS bucket, entity_id,
+           COUNT(*) FILTER (WHERE state_numeric IS NOT NULL) AS samples,
+           COUNT(*) FILTER (WHERE is_state_change IS NOT FALSE) AS changes
+    FROM ha_states
+    WHERE time >= $1::timestamptz AND time < $1::timestamptz + INTERVAL '24 hours'
+    GROUP BY 1, 2
+),
+raw_day AS (
+    SELECT entity_id, SUM(samples) AS samples, SUM(changes) AS changes FROM raw GROUP BY 1
+)
+SELECT EXISTS (
+    SELECT 1 FROM ha_states_hourly a LEFT JOIN raw r USING (bucket, entity_id)
+    WHERE a.bucket >= $1::timestamptz AND a.bucket < $1::timestamptz + INTERVAL '24 hours'
+      AND a.sample_count > COALESCE(r.samples, 0)
+) OR EXISTS (
+    SELECT 1
+    FROM (SELECT bucket, entity_id, SUM(state_change_count) AS changes
+          FROM ha_state_changes_hourly
+          WHERE bucket >= $1::timestamptz AND bucket < $1::timestamptz + INTERVAL '24 hours'
+          GROUP BY 1, 2) a
+    LEFT JOIN raw r USING (bucket, entity_id)
+    WHERE a.changes > COALESCE(r.changes, 0)
+) OR EXISTS (
+    SELECT 1 FROM ha_states_daily a LEFT JOIN raw_day r USING (entity_id)
+    WHERE a.bucket = $1::timestamptz AND a.sample_count > COALESCE(r.samples, 0)
+) OR EXISTS (
+    SELECT 1
+    FROM (SELECT entity_id, SUM(state_change_count) AS changes
+          FROM ha_state_changes_daily WHERE bucket = $1::timestamptz GROUP BY 1) a
+    LEFT JOIN raw_day r USING (entity_id)
+    WHERE a.changes > COALESCE(r.changes, 0)
+)
 """
 
 BACKFILL_SET_DONE_SQL = """

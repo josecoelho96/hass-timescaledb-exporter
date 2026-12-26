@@ -503,6 +503,118 @@ async def test_lowering_then_raising_the_retention(
         assert daily == await conn.fetch("SELECT * FROM ha_states_daily ORDER BY bucket, entity_id")
 
 
+async def apply_retention(pool: asyncpg.Pool, days: int) -> None:
+    """Drop what the retention policy would."""
+    for view in ("ha_states", "ha_states_5min"):
+        await pool.execute(f"SELECT drop_chunks('{view}', now() - INTERVAL '{days} days')")
+
+
+async def test_lowering_then_raising_the_retention_twice(
+    db_pool: asyncpg.Pool, tmp_path: Path, base: datetime, issues: Any
+) -> None:
+    distinct = await seed_legacy(db_pool, tmp_path, base)
+    backfill = make_backfill(**{CONF_RETENTION_RAW_DAYS: 0})
+    await backfill.run(db_pool)
+    for _ in range(2):
+        await apply_retention(db_pool, 20)
+        backfill._entry.options[CONF_RETENTION_RAW_DAYS] = 20  # type: ignore[index]
+        await backfill.run(db_pool)
+        assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == 0
+        backfill._entry.options[CONF_RETENTION_RAW_DAYS] = 0  # type: ignore[index]
+        await backfill.run(db_pool)
+        assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == distinct
+        async with db_pool.acquire() as conn:
+            assert await aggregates_match_raw_data(conn, base)
+
+
+async def test_raising_the_retention_when_nothing_was_copied(
+    db_pool: asyncpg.Pool, tmp_path: Path, base: datetime, issues: Any
+) -> None:
+    """The oldest chunk is newer than the legacy data, but nothing was dropped."""
+    distinct = await seed_legacy(db_pool, tmp_path, base)
+    now = past_hour(2)
+    await db_pool.execute(
+        "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.live', 'a')", now
+    )
+    backfill = make_backfill(**{CONF_RETENTION_RAW_DAYS: 10})
+    await backfill.run(db_pool)
+    assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == 1
+
+    backfill._entry.options[CONF_RETENTION_RAW_DAYS] = 365  # type: ignore[index]
+    await backfill.run(db_pool)
+    assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == distinct + 1
+    async with db_pool.acquire() as conn:
+        assert await aggregates_match_raw_data(conn, base)  # the last legacy day too
+
+
+@pytest.mark.parametrize(("chunk_days", "compressed"), [(1, False), (1, True), (7, False)])
+async def test_rows_dropped_in_the_middle_of_the_copy_come_back(
+    db_pool: asyncpg.Pool,
+    tmp_path: Path,
+    base: datetime,
+    issues: Any,
+    chunk_days: int,
+    compressed: bool,
+) -> None:
+    """The retention was lowered and raised while the copy was interrupted."""
+    distinct = await seed_legacy(db_pool, tmp_path, base)
+    await db_pool.execute(
+        "SELECT set_chunk_time_interval('ha_states', $1::interval)", timedelta(days=chunk_days)
+    )
+    backfill = make_backfill(**{CONF_RETENTION_RAW_DAYS: 0})
+
+    def interrupt(_progress: Any) -> None:
+        raise Interrupted
+
+    backfill.after_window = interrupt
+    with pytest.raises(Interrupted):
+        await backfill.run_once(db_pool)
+    await apply_retention(db_pool, 20)
+    # A row for an old time, such as from the spool, says nothing about the days after it.
+    await db_pool.execute(
+        "INSERT INTO ha_states (time, entity_id, state) VALUES ($1, 'sensor.late', 'a')",
+        base - timedelta(days=20),
+    )
+    if compressed:
+        await db_pool.execute("SELECT compress_chunk(c) FROM show_chunks('ha_states') c")
+
+    resumed = make_backfill(**{CONF_RETENTION_RAW_DAYS: 0})
+    await resumed.run(db_pool)
+    assert resumed.backfill_phase == "done"
+    assert await db_pool.fetchval("SELECT COUNT(*) FROM ha_states") == distinct + 1
+    async with db_pool.acquire() as conn:
+        assert await aggregates_match_raw_data(conn, base)
+
+
+async def test_drop_waits_for_a_backfill_that_starts_again(
+    db_pool: asyncpg.Pool,
+    tmp_path: Path,
+    base: datetime,
+    issues: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(backfill_module, "DROP_LOCK_ATTEMPTS", 3)
+    await seed_legacy(db_pool, tmp_path, base)
+    await make_backfill().run(db_pool)
+    async with db_pool.acquire() as conn, db_pool.acquire() as other:
+        assert await other.fetchval(backfill_module.BACKFILL_TRY_LOCK_SQL)
+
+        async def reopen() -> None:
+            await asyncio.sleep(0.3)
+            await _set_phase(other, "copy")
+            await other.execute(backfill_module.BACKFILL_UNLOCK_SQL)
+
+        task = asyncio.create_task(reopen())
+        with pytest.raises(LegacyDropRefused) as err:
+            await drop_legacy_data(conn, include_aggregates=True)
+        await task
+        assert (err.value.key, err.value.placeholders) == ("backfill_not_done", {"phase": "copy"})
+        assert "ha_states_legacy" in await legacy_objects(conn)
+        # Refusing frees the lock, for the backfill to go on.
+        assert await other.fetchval(backfill_module.BACKFILL_TRY_LOCK_SQL)
+        await other.execute(backfill_module.BACKFILL_UNLOCK_SQL)
+
+
 async def test_the_refresh_leaves_out_dropped_raw_data(
     db_pool: asyncpg.Pool, tmp_path: Path, base: datetime, issues: Any
 ) -> None:

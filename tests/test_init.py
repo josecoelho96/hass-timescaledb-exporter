@@ -23,6 +23,7 @@ from custom_components.timescaledb_exporter.const import (
     SupervisorState,
     WriterState,
 )
+from custom_components.timescaledb_exporter.db.backfill import BackfillProgress
 from custom_components.timescaledb_exporter.db.sql import (
     DIAG_DEAD_LETTERS_SQL,
     SELECT_REGISTRY_IDS_SQL,
@@ -314,6 +315,34 @@ async def test_changed_options_reach_the_backfill_after_the_policies(
         )
         await hass.async_block_till_done()
     check.assert_awaited_once_with(runtime.pool)
+
+
+async def test_options_saved_during_an_outage_reach_the_database_and_the_backfill(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await hass.async_block_till_done()
+    await runtime.backfill.stop()
+    runtime.backfill.progress = BackfillProgress(phase="done")
+    db.retention.reset_mock()
+    db.retention.side_effect = [ConnectionError("down"), None]
+
+    started = asyncio.Event()
+
+    async def run(pool: MagicMock) -> None:
+        assert db.retention.await_count == 2
+        started.set()
+
+    with patch.object(runtime.backfill, "run", run):
+        hass.config_entries.async_update_entry(
+            config_entry, options={**config_entry.options, "retention_raw_days": 3000}
+        )
+        async with asyncio.timeout(5):
+            await started.wait()
+    assert db.retention.await_args.kwargs["retention_raw_days"] == 3000
 
 
 async def test_options_saved_while_applying_policies_are_applied(
