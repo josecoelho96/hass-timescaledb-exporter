@@ -324,11 +324,15 @@ async def _async_load_spool(
 async def _async_options_updated(
     hass: HomeAssistant, entry: TimescaleDBExporterConfigEntry
 ) -> None:
-    """Handle options update — update exporter filters and DB policies."""
+    """Apply changed options to the running exporter and the DB policies."""
     runtime: TimescaleExporterRuntimeData = entry.runtime_data
     options = entry.options
 
     runtime.entity_filter.async_update(options)
+    runtime.exporter.set_batching(
+        options.get(CONF_BATCH_SIZE, DEFAULT_BATCH_SIZE),
+        options.get(CONF_FLUSH_INTERVAL, DEFAULT_FLUSH_INTERVAL),
+    )
     runtime.exporter.set_spool_max_bytes(
         options.get(CONF_SPOOL_MAX_MB, DEFAULT_SPOOL_MAX_MB) * 1024 * 1024
     )
@@ -347,7 +351,7 @@ async def _async_options_updated(
     except Exception:
         _LOGGER.exception("Failed to apply updated policies to TimescaleDB")
 
-    _LOGGER.debug("Exporter options updated (filters + policies)")
+    _LOGGER.debug("Exporter options updated")
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: TimescaleDBExporterConfigEntry) -> bool:

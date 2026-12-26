@@ -72,6 +72,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Changes to the batch size and flush interval options apply when they're saved. They used to need a reload or a restart.
 - The excluded entity patterns and domains can be cleared in the options again: an emptied field got its old value back.
 - Stopping Home Assistant during the legacy backfill no longer logs "Resetting connection with an active transaction" (D8), nor an error if the database goes away at that moment.
 - The status sensor never showed `error` in Home Assistant: each poll cleared it before the state was read.
@@ -99,6 +100,7 @@ All notable changes to this project will be documented in this file.
 - The minimum Home Assistant version is now 2025.2.0, the first release on Python 3.13 (0.1.1 declared 2024.1.0, but never worked before 2024.4: the config flow failed to load because `ConfigFlowResult` doesn't exist there). CI tests the minimum, the newest release for Python 3.13 and the newest release overall.
 - asyncpg 0.32.0 (was 0.31.0).
 - `batch_size` is now the number of rows per INSERT statement (B5). The default changes from 50 to 500 and the options flow allows 1–5000. Existing installs keep their configured value.
+- The default flush interval is now 5 seconds instead of 1, for fewer write transactions. New rows show up a little later, and a crash or power cut can lose up to 5 seconds of state changes while the database is reachable. Installs whose options were saved keep their configured value.
 - The in-memory write queue now holds 50,000 state changes instead of 10,000. A typical queued event takes about 0.5 KB. With the disk spool, the queue only needs to absorb bursts; long outages spill to disk.
 - When the in-memory queue is full, the **oldest** queued state change is dropped to make room, instead of the newest.
 - Docker Compose and CI pin TimescaleDB to `timescale/timescaledb-ha:pg18.7-ts2.32.3`, matching production.
