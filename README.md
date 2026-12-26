@@ -202,9 +202,13 @@ FROM ha_states s
 JOIN ha_states p
   ON p.context_id = s.context_parent_id
  AND p.time BETWEEN s.time - INTERVAL '1 hour' AND s.time
+ AND p.time >= CURRENT_DATE - INTERVAL '1 hour'  -- or it reads the whole table
+ AND p.is_state_change
 WHERE s.entity_id = 'light.living_room' AND s.is_state_change AND s.time >= CURRENT_DATE
 ORDER BY s.time;
 ```
+
+If one action changed several entities, such as a group and its lights, they share a context, and the second query lists each of them as the cause.
 
 Changes that a device reports by itself have neither id, and neither do rows from before v0.2.0. Home Assistant only links a device's response to an action for about 5 seconds.
 
@@ -223,6 +227,7 @@ FROM ha_states s
 JOIN ha_events e
   ON e.context_id = s.context_id
  AND e.time BETWEEN s.time - INTERVAL '1 hour' AND s.time + INTERVAL '1 second'
+ AND e.time >= CURRENT_DATE - INTERVAL '1 hour'
 WHERE s.entity_id = 'light.living_room' AND s.is_state_change AND s.time >= CURRENT_DATE
 ORDER BY s.time, e.time;
 ```
