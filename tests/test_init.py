@@ -23,6 +23,7 @@ from custom_components.timescaledb_exporter.const import (
     SupervisorState,
     WriterState,
 )
+from custom_components.timescaledb_exporter.db.backfill import BackfillProgress
 from custom_components.timescaledb_exporter.db.sql import (
     DIAG_DEAD_LETTERS_SQL,
     SELECT_REGISTRY_IDS_SQL,
@@ -292,6 +293,56 @@ async def test_auth_error_during_migration_starts_reauth(
         await runtime.supervisor.wait_ready()
     await hass.async_block_till_done()
     assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
+
+
+async def test_changed_options_reach_the_backfill_after_the_policies(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    """The old retention policy could drop what a reopened backfill copies."""
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await hass.async_block_till_done()
+    applied = db.retention.await_count
+
+    async def changed(pool: MagicMock) -> None:
+        assert db.retention.await_count == applied + 1
+
+    with patch.object(runtime.backfill, "async_options_changed", side_effect=changed) as check:
+        hass.config_entries.async_update_entry(
+            config_entry, options={**config_entry.options, "retention_raw_days": 3000}
+        )
+        await hass.async_block_till_done()
+    check.assert_awaited_once_with(runtime.pool)
+
+
+async def test_options_saved_during_an_outage_reach_the_database_and_the_backfill(
+    hass: HomeAssistant, config_entry: MockConfigEntry, db: DbMocks
+) -> None:
+    await _setup(hass, config_entry)
+    runtime = config_entry.runtime_data
+    async with asyncio.timeout(5):
+        await runtime.supervisor.wait_ready()
+    await hass.async_block_till_done()
+    await runtime.backfill.stop()
+    runtime.backfill.progress = BackfillProgress(phase="done")
+    db.retention.reset_mock()
+    db.retention.side_effect = [ConnectionError("down"), None]
+
+    started = asyncio.Event()
+
+    async def run(pool: MagicMock) -> None:
+        assert db.retention.await_count == 2
+        started.set()
+
+    with patch.object(runtime.backfill, "run", run):
+        hass.config_entries.async_update_entry(
+            config_entry, options={**config_entry.options, "retention_raw_days": 3000}
+        )
+        async with asyncio.timeout(5):
+            await started.wait()
+    assert db.retention.await_args.kwargs["retention_raw_days"] == 3000
 
 
 async def test_options_saved_while_applying_policies_are_applied(

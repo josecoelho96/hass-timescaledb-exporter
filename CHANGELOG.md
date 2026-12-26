@@ -75,6 +75,9 @@ All notable changes to this project will be documented in this file.
 - Changes to the batch size and flush interval options apply when they're saved. They used to need a reload or a restart.
 - The excluded entity patterns and domains can be cleared in the options again: an emptied field got its old value back.
 - Stopping Home Assistant during the legacy backfill no longer logs "Resetting connection with an active transaction" (D8), nor an error if the database goes away at that moment.
+- Raising the raw data retention after the legacy backfill has finished now copies the older data too, for as long as the legacy table exists (D9). Data that a lower setting removed from `ha_states` meanwhile comes back as well, if it dates from before the upgrade.
+- The backfill's start log shows the range it will copy, not the whole legacy range (D10).
+- With a raw data retention, the backfill copies the whole day the retention starts in. The aggregates of that day were based on part of it.
 - The status sensor never showed `error` in Home Assistant: each poll cleared it before the state was read.
 - The Grafana "Compression Ratio" panel and the compression stats in the diagnostics work again on current TimescaleDB versions, which no longer have the view they used.
 - Refreshing the continuous aggregates after replaying the disk spool no longer reaches back past the raw data retention, which would have emptied older aggregate rows.
